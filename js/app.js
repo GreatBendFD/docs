@@ -188,6 +188,7 @@ const S = {
   rigId: null, rsub: 'checks', eq: { q: '', where: 'all', cat: 'all', ret: false }, showArch: {}, showBase: {}, defShow: 'open',
   audit: null, auditLoading: false, auditError: '', pushState: 'unsupported', pushError: '',
   needsPassword: AUTH_LINK_TYPE === 'invite' || AUTH_LINK_TYPE === 'recovery', pwSaving: false, pwError: '', forgotSent: false,
+  acctStatus: null, acctLoading: false, acctError: '',
   events: [], signups: [], trainings: [], attendanceRows: [], eventAttendanceRows: [], ev: { month: '', day: '', past: false },
   threads: [], replies: [], boardReads: [], brdBoard: null, brdThread: null,
   apptests: [], apptestResults: [], duties: [], dutyLog: []
@@ -199,6 +200,7 @@ function resetState() {
   S.me = null; S.access = null; S.priv = null; S.perms = {}; S.members = []; S.reqs = []; S.records = []; S.messages = []; S.dismissed = new Set(); S.tab = 'home'; S.mtab = 'roster'; S.q = ''; S.od = { none: true, soon: true }; S.error = '';
   S.rigs = []; S.equipment = []; S.items = []; S.sessions = []; S.results = []; S.defs = []; S.rigId = null; S.rsub = 'checks'; S.eq = { q: '', where: 'all', cat: 'all', ret: false }; S.showArch = {}; S.showBase = {}; S.defShow = 'open';
   S.audit = null; S.auditLoading = false; S.auditError = ''; S.loading = false;
+  S.acctStatus = null; S.acctLoading = false; S.acctError = '';
   S.events = []; S.signups = []; S.trainings = []; S.attendanceRows = []; S.eventAttendanceRows = []; S.ev = { month: '', day: '', past: false };
   S.threads = []; S.replies = []; S.boardReads = []; S.brdBoard = null; S.brdThread = null;
   S.apptests = []; S.apptestResults = []; S.duties = []; S.dutyLog = [];
@@ -400,8 +402,9 @@ function membersView() {
   if (S.perms.view_roster) tabs.push(['overdue', 'Overdue']);
   if (S.perms.view_roster || S.perms.manage_training) tabs.push(['training', 'Training']);
   if (S.perms.manage_members) tabs.push(['reqs', 'Requirements']);
+  if (S.perms.manage_members) tabs.push(['accounts', 'Accounts']);
   if (!tabs.some(t => t[0] === S.mtab)) S.mtab = 'roster';
-  const body = S.mtab === 'reqs' ? reqsView() : S.mtab === 'overdue' ? overdueView() : S.mtab === 'training' ? trainingsView() : rosterView();
+  const body = S.mtab === 'reqs' ? reqsView() : S.mtab === 'overdue' ? overdueView() : S.mtab === 'training' ? trainingsView() : S.mtab === 'accounts' ? acctsView() : rosterView();
   return `<div class="head-row"><h1>Members</h1>${S.mtab === 'roster' && S.perms.manage_members ? '<button class="btn primary" data-action="mem-new">Add member</button>' : ''}</div>
     ${tabs.length > 1 ? `<div class="subtabs">${tabs.map(([k, l]) => `<button data-action="mtab" data-tab="${k}"${S.mtab === k ? ' aria-current="page"' : ''}>${l}</button>`).join('')}</div>` : ''}
     ${body}`;
@@ -420,9 +423,9 @@ function memSheet(id) {
     </div>
     <div class="sheet-f"><button class="btn" data-action="m-close">Close</button>${S.perms.admin_setup ? `<button class="btn danger" data-action="mem-delete" data-id="${esc(id)}">Delete</button>` : ''}${S.perms.manage_members && id !== (S.me && S.me.id) ? `<button class="btn" data-action="mem-invite" data-id="${esc(id)}">${m.user_id ? 'Resend invite' : 'Send invite'}</button>` : ''}${S.perms.manage_members ? `<button class="btn primary" data-action="mem-edit" data-id="${esc(id)}">Edit</button>` : ''}</div>`;
 }
-async function sendOneInvite(id) {
+async function sendOneInvite(id, btn) {
   const m = D.memById[id]; if (!m) return;
-  const btn = document.querySelector('[data-action=mem-invite]'); if (btn) { btn.disabled = true; btn.textContent = 'Sending…'; }
+  if (btn) { btn.disabled = true; btn.textContent = 'Sending…'; }
   try {
     const r = await sb.functions.invoke('invite-members', { body: { member_ids: [id], allow_reinvite: true } });
     if (r.error) { r.error.message = await functionErrorMessage(r.error); throw r.error; }
@@ -1386,6 +1389,22 @@ async function sendInvites(memberIds) {
     return true;
   } catch (e) { toast('Could not send invites: ' + ((e && e.message) || String(e)), 'bad'); return false; }
 }
+async function loadAcctStatus() {
+  S.acctLoading = true; S.acctError = ''; render();
+  try {
+    const r = await sb.functions.invoke('invite-members', { body: { list_status: true } });
+    if (r.error) { r.error.message = await functionErrorMessage(r.error); throw r.error; }
+    S.acctStatus = (r.data && r.data.members) || [];
+  } catch (e) { S.acctError = (e && e.message) || String(e); }
+  S.acctLoading = false; render();
+}
+const ACCT_LABEL = { active: ['Signed in', 'ok'], pending: ['Invited, waiting', 'warn'], not_invited: ['Not invited yet', ''], no_email: ['No email on file', 'bad'], unknown: ['Could not check', 'bad'] };
+function acctsView() {
+  const list = (S.acctStatus || []).slice().sort((a, b) => a.name.localeCompare(b.name));
+  return `<div class="head-row"><div><h3>Accounts</h3><span class="muted sm">Who's signed in, who's still waiting, and who hasn't been invited.</span></div><button class="btn sm" data-action="acct-refresh">Refresh</button></div>
+    ${S.acctError ? `<div class="card empty">Could not check account status: ${esc(S.acctError)}</div>` : S.acctLoading && !list.length ? '<div class="card empty">Checking…</div>' :
+    `<div class="card list">${list.map(a => { const [label, tone] = ACCT_LABEL[a.status] || ['Unknown', '']; return `<div class="li"><div class="t"><b>${esc(a.name)}</b><span class="muted sm">${esc(a.email || 'No email on file')}</span></div><div class="acts">${chip(label, tone)}${a.status === 'not_invited' || a.status === 'pending' ? `<button class="btn sm" data-action="mem-invite" data-id="${esc(a.id)}">${a.status === 'pending' ? 'Resend invite' : 'Send invite'}</button>` : ''}</div></div>`; }).join('') || '<div class="empty">No active members yet.</div>'}</div>`}`;
+}
 async function openInvitePicker() {
   const btn = document.querySelector('[data-action=invite-members]'); if (btn) btn.disabled = true;
   try {
@@ -2194,12 +2213,13 @@ document.addEventListener('click', async e => {
   else if (a === 'mem-new') { openMemberForm(null); }
   else if (a === 'mem-edit') { if (MS.length) MS.pop(); openMemberForm(el.dataset.id); }
   else if (a === 'mem-delete') { deleteMember(el.dataset.id); }
-  else if (a === 'mem-invite') { sendOneInvite(el.dataset.id); }
+  else if (a === 'mem-invite') { sendOneInvite(el.dataset.id, el); }
+  else if (a === 'acct-refresh') { loadAcctStatus(); }
   else if (a === 'invite-members') { openInvitePicker(); }
   else if (a === 'invite-pick-all') { document.querySelectorAll('.invite-pick').forEach(el => el.checked = true); }
   else if (a === 'invite-pick-none') { document.querySelectorAll('.invite-pick').forEach(el => el.checked = false); }
   else if (a === 'invite-pick-send') { sendPickedInvites(); }
-  else if (a === 'mtab') { S.mtab = el.dataset.tab; render(); }
+  else if (a === 'mtab') { S.mtab = el.dataset.tab; if (S.mtab === 'accounts' && S.acctStatus === null && !S.acctLoading) loadAcctStatus(); render(); }
   else if (a === 'req-new') { MS.push(() => reqFormHtml(null)); drawModal(); reqFormMount($('#modal-root')); }
   else if (a === 'req-edit') { const r = S.reqs.find(x => x.id === el.dataset.id); if (r) { if (MS.length) MS.pop(); MS.push(() => reqFormHtml(r)); drawModal(); reqFormMount($('#modal-root')); } }
   else if (a === 'req-archive') { toggleReqArchive(el.dataset.id, el.dataset.on === '1'); }
