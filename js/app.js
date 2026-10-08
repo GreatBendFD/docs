@@ -1282,7 +1282,8 @@ const RIGACTIONS = {
   'doclib-new': () => { MS.push(() => docFormHtml(null)); drawModal(); },
   'doclib-edit': el => { const d = S.docs.find(x => x.id === el.dataset.id); if (d) { if (MS.length) MS.pop(); MS.push(() => docFormHtml(d)); drawModal(); } },
   'doclib-delete': el => deleteDoc(el.dataset.id),
-  'duty-done': el => { markDutyDone(el.dataset.id); }
+  'duty-done': el => { markDutyDone(el.dataset.id); },
+  'tab-more': () => { MS.push(() => moreSheet()); drawModal(); }
 };
 
 /* ---------- records: exports and the change log ---------- */
@@ -2141,13 +2142,39 @@ async function deleteDoc(id) {
 }
 
 /* ---------- rendering ---------- */
+// The bottom bar only has room for a handful of comfortably-sized buttons.
+// Once there are more tabs than that, the extra ones move into a "More"
+// sheet instead of all squeezing in at once, tiny and hard to tell apart.
+// TAB_OVERFLOW is rebuilt by renderTabs() on every render and read by the
+// "More" sheet, so the sheet always lists whatever didn't fit that time.
+let TAB_OVERFLOW = [];
+const TAB_BAR_MAX = 4; // primary buttons shown before a "More" button is added
+function moreSheet() {
+  const body = `<div class="card list">${TAB_OVERFLOW.map(([k, l]) => `<button class="li" style="width:100%;text-align:left;background:none;border:0;cursor:pointer" data-action="tab" data-tab="${k}"><div class="t"><b>${esc(l)}</b></div></button>`).join('')}</div>`;
+  return sheet('More', body, '<button class="btn" data-action="m-close">Close</button>');
+}
 function renderTabs() {
   const el = $('#tabs'), who = $('#who');
   if (!session || !S.me || S.needsPassword) { el.innerHTML = ''; who.innerHTML = session ? `<button class="btn sm" data-action="signout">Sign out</button>` : ''; return; }
   const T = (k, l) => `<button data-action="tab" data-tab="${k}"${S.tab === k ? ' aria-current="page"' : ''}>${l}</button>`;
   const showMem = S.perms.view_roster || S.perms.manage_members;
   const showApp = S.perms.view_apparatus;
-  el.innerHTML = T('home', 'Home') + (S.me ? T('events', 'Events') + T('board', 'Board') + T('duties', 'Duties') + T('docs', 'Documents') : '') + (showApp ? T('rigs', 'Apparatus') + T('equipment', 'Equipment') : '') + (showMem ? T('members', 'Members') : '') + ((S.perms.view_roster || S.perms.manage_training) ? T('training', 'Training') : '') + (S.perms.post_messages ? T('msgs', 'Messages') : '') + (S.perms.admin_setup ? T('records', 'Records') : '');
+  const items = [['home', 'Home']];
+  if (S.me) items.push(['events', 'Events']);
+  if (showApp) items.push(['rigs', 'Apparatus']);
+  if (showMem) items.push(['members', 'Members']);
+  if (S.me) items.push(['duties', 'Duties']);
+  if (S.me) items.push(['docs', 'Documents']);
+  if (showApp) items.push(['equipment', 'Equipment']);
+  if (S.perms.view_roster || S.perms.manage_training) items.push(['training', 'Training']);
+  if (S.me) items.push(['board', 'Board']);
+  if (S.perms.post_messages) items.push(['msgs', 'Messages']);
+  if (S.perms.admin_setup) items.push(['records', 'Records']);
+  let primary = items, overflow = [];
+  if (items.length > TAB_BAR_MAX + 1) { primary = items.slice(0, TAB_BAR_MAX); overflow = items.slice(TAB_BAR_MAX); }
+  TAB_OVERFLOW = overflow;
+  const moreCurrent = overflow.some(([k]) => k === S.tab);
+  el.innerHTML = primary.map(([k, l]) => T(k, l)).join('') + (overflow.length ? `<button data-action="tab-more"${moreCurrent ? ' aria-current="page"' : ''}>More</button>` : '');
   who.innerHTML = `<button class="btn sm" data-action="signout">Sign out</button>`;
 }
 function render() {
@@ -2261,7 +2288,7 @@ async function loadAll(isRetry) {
 document.addEventListener('click', async e => {
   const el = e.target.closest('[data-action]'); if (!el) return;
   const a = el.dataset.action;
-  if (a === 'tab') { S.tab = el.dataset.tab; if (S.tab === 'rigs') S.rigId = null; if (S.tab === 'board') { S.brdBoard = null; S.brdThread = null; } if (S.tab === 'records' && S.audit === null && !S.auditLoading) loadAudit(); render(); window.scrollTo(0, 0); }
+  if (a === 'tab') { if (MS.length) { MS.length = 0; drawModal(); } S.tab = el.dataset.tab; if (S.tab === 'rigs') S.rigId = null; if (S.tab === 'board') { S.brdBoard = null; S.brdThread = null; } if (S.tab === 'records' && S.audit === null && !S.auditLoading) loadAudit(); render(); window.scrollTo(0, 0); }
   else if (a === 'signout') { await sb.auth.signOut(); }
   else if (a === 'reload') { loadAll(); }
   else if (a === 'forgot-pw') { const emailField = document.querySelector('#f-signin [name=email]'); requestPasswordReset(emailField ? emailField.value.trim() : ''); }
