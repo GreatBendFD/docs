@@ -191,7 +191,7 @@ const S = {
   acctStatus: null, acctLoading: false, acctError: '',
   events: [], signups: [], trainings: [], attendanceRows: [], eventAttendanceRows: [], ev: { month: '', day: '', past: false },
   threads: [], replies: [], boardReads: [], brdBoard: null, brdThread: null,
-  apptests: [], apptestResults: [], duties: [], dutyLog: []
+  apptests: [], apptestResults: [], duties: [], dutyLog: [], docs: [], docFilter: 'all'
 };
 let D = { latest: {}, memById: {} };
 const MS = [];
@@ -204,6 +204,7 @@ function resetState() {
   S.events = []; S.signups = []; S.trainings = []; S.attendanceRows = []; S.eventAttendanceRows = []; S.ev = { month: '', day: '', past: false };
   S.threads = []; S.replies = []; S.boardReads = []; S.brdBoard = null; S.brdThread = null;
   S.apptests = []; S.apptestResults = []; S.duties = []; S.dutyLog = [];
+  S.docs = []; S.docFilter = 'all';
   D = { latest: {}, memById: {} }; MS.length = 0;
 }
 
@@ -400,11 +401,10 @@ function reqsView() {
 function membersView() {
   const tabs = [['roster', 'Roster']];
   if (S.perms.view_roster) tabs.push(['overdue', 'Overdue']);
-  if (S.perms.view_roster || S.perms.manage_training) tabs.push(['training', 'Training']);
   if (S.perms.manage_members) tabs.push(['reqs', 'Requirements']);
   if (S.perms.manage_members) tabs.push(['accounts', 'Accounts']);
   if (!tabs.some(t => t[0] === S.mtab)) S.mtab = 'roster';
-  const body = S.mtab === 'reqs' ? reqsView() : S.mtab === 'overdue' ? overdueView() : S.mtab === 'training' ? trainingsView() : S.mtab === 'accounts' ? acctsView() : rosterView();
+  const body = S.mtab === 'reqs' ? reqsView() : S.mtab === 'overdue' ? overdueView() : S.mtab === 'accounts' ? acctsView() : rosterView();
   return `<div class="head-row"><h1>Members</h1>${S.mtab === 'roster' && S.perms.manage_members ? '<button class="btn primary" data-action="mem-new">Add member</button>' : ''}</div>
     ${tabs.length > 1 ? `<div class="subtabs">${tabs.map(([k, l]) => `<button data-action="mtab" data-tab="${k}"${S.mtab === k ? ' aria-current="page"' : ''}>${l}</button>`).join('')}</div>` : ''}
     ${body}`;
@@ -1278,6 +1278,10 @@ const RIGACTIONS = {
   'duty-open': el => { MS.push(() => dutyDetailSheet(el.dataset.id)); drawModal(); },
   'duty-edit': el => { const d = S.duties.find(x => x.id === el.dataset.id); if (d) { if (MS.length) MS.pop(); MS.push(() => dutyFormHtml(d)); drawModal(); dutyFormMount($('#modal-root')); } },
   'duty-archive': async el => { if (!window.confirm('Archive this duty? Its history is kept.')) return; const r = await sb.from('duties').update({ active: false }).eq('id', el.dataset.id); if (r.error) { toast('Could not save: ' + r.error.message, 'bad'); return; } MS.length = 0; drawModal(); toast('Duty archived', 'ok'); loadAll(); },
+  'doc-filter': el => { S.docFilter = el.dataset.cat; render(); },
+  'doclib-new': () => { MS.push(() => docFormHtml(null)); drawModal(); },
+  'doclib-edit': el => { const d = S.docs.find(x => x.id === el.dataset.id); if (d) { if (MS.length) MS.pop(); MS.push(() => docFormHtml(d)); drawModal(); } },
+  'doclib-delete': el => deleteDoc(el.dataset.id),
   'duty-done': el => { markDutyDone(el.dataset.id); }
 };
 
@@ -1717,7 +1721,8 @@ const REQ_FREQ_LOOKUP = () => Object.fromEntries(S.reqs.map(r => [r.id, r]));
 function trainingsView() {
   const list = S.trainings.slice().sort((a, b) => (b.date || '').localeCompare(a.date || ''));
   const reqById = REQ_FREQ_LOOKUP();
-  return `<div class="head-row"><div><h3>Trainings</h3><span class="muted sm">Meetings, drills and classes, with who attended.</span></div>${S.perms.manage_training ? '<button class="btn primary" data-action="tr-new">Add a training</button>' : ''}</div>
+  return `<div class="head-row"><h1>Training</h1>${S.perms.manage_training ? '<button class="btn primary" data-action="tr-new">Add a training</button>' : ''}</div>
+    <div class="muted sm" style="margin:-8px 0 12px">Past trainings, topics covered and who attended.</div>
     <div class="card list">${list.length ? list.map(t => {
       const n = (D.attendance[t.id] || []).length, rq = t.satisfies_requirement_id ? reqById[t.satisfies_requirement_id] : null;
       return `<div class="li"><div class="t"><button class="btn ghost" style="padding:0;min-height:0;justify-content:flex-start;font-weight:600;color:var(--ink);text-align:left" data-action="tr-open" data-id="${esc(t.id)}">${esc(t.title)}</button><span class="muted sm">${esc(fmt(t.date))}${t.hours ? ', ' + t.hours + ' ' + plural(Number(t.hours), 'hour') : ''}${t.instructor ? ', taught by ' + esc(t.instructor) : ''}${rq ? '. Satisfies ' + esc(rq.name) : ''}</span></div><div class="acts">${chip(n + ' ' + plural(n, 'attendee'))}</div></div>`;
@@ -2089,6 +2094,52 @@ async function markDutyDone(id) {
   toast('Marked done', 'ok'); loadAll();
 }
 
+/* ---------- department documents (SOGs, SDS sheets, bylaws) ---------- */
+const DOC_CATS = [['sog', 'SOGs'], ['sds', 'SDS sheets'], ['bylaws', 'Bylaws'], ['other', 'Other']];
+const DOC_CAT_LABEL = Object.fromEntries(DOC_CATS);
+function docsView() {
+  const f = S.docFilter || 'all';
+  const list = S.docs.filter(d => f === 'all' || d.category === f).slice().sort((a, b) => a.title.localeCompare(b.title));
+  const filterTabs = [['all', 'All']].concat(DOC_CATS);
+  return `<div class="head-row"><h1>Documents</h1>${S.perms.admin_setup ? '<button class="btn primary" data-action="doclib-new">Add a document</button>' : ''}</div>
+    <div class="muted sm" style="margin:-8px 0 12px">SOGs, SDS sheets, bylaws and anything else worth keeping on hand.</div>
+    <div class="subtabs">${filterTabs.map(([k, l]) => `<button data-action="doc-filter" data-cat="${k}"${f === k ? ' aria-current="page"' : ''}>${l}</button>`).join('')}</div>
+    <div class="card list">${list.length ? list.map(d => `<div class="li"><div class="t"><button class="btn ghost" style="padding:0;min-height:0;justify-content:flex-start;font-weight:600;color:var(--ink);text-align:left" data-action="doc-open" data-path="${esc(d.file_path)}">${esc(d.title)}</button><span class="muted sm">${esc(DOC_CAT_LABEL[d.category] || 'Other')}${d.notes ? ' -- ' + esc(d.notes) : ''}</span></div><div class="acts">${S.perms.admin_setup ? `<button class="btn sm" data-action="doclib-edit" data-id="${esc(d.id)}">Edit</button>` : ''}</div></div>`).join('') : '<div class="empty">No documents yet.</div>'}</div>`;
+}
+function docFormHtml(d) {
+  const x = d || { category: 'sog' };
+  return `<div class="sheet-h"><div><h2>${d ? 'Edit document' : 'Add a document'}</h2></div><button class="x" data-action="m-close" aria-label="Close">×</button></div>
+    <div class="sheet-b"><form id="f-doclib" class="form" data-id="${esc(x.id || '')}">
+      <label class="f"><span>Title</span><input name="title" value="${esc(x.title || '')}" required placeholder="Interior Fire Attack SOG"></label>
+      <label class="f"><span>Category</span><select name="category">${DOC_CATS.map(([k, l]) => `<option value="${k}"${x.category === k ? ' selected' : ''}>${l}</option>`).join('')}</select></label>
+      <label class="f"><span>Notes</span><textarea name="notes">${esc(x.notes || '')}</textarea></label>
+      <label class="f"><span>File${d ? ' (choose a new one to replace it)' : ''}</span><input name="file" type="file" accept="application/pdf,image/*,.doc,.docx"${d ? '' : ' required'}></label>
+      ${d && x.file_path ? `<button type="button" class="btn sm" data-action="doc-open" data-path="${esc(x.file_path)}">View current file</button>` : ''}
+    </form></div>
+    <div class="sheet-f"><button class="btn" data-action="m-close">Cancel</button>${d ? `<button class="btn danger" data-action="doclib-delete" data-id="${esc(x.id)}">Delete</button>` : ''}${saveBtn('f-doclib')}</div>`;
+}
+async function saveDocForm(form) {
+  const fd = new FormData(form), id = form.dataset.id || null;
+  const title = fd.get('title').trim(); if (!title) { toast('Give the document a title.', 'bad'); return; }
+  const file = fd.get('file');
+  if (!id && !(file && file.size)) { toast('Choose a file to upload.', 'bad'); return; }
+  const btn = form.querySelector('button[type=submit]'); if (btn) btn.disabled = true;
+  try {
+    const data = { title, category: fd.get('category'), notes: (fd.get('notes') || '').trim() };
+    if (file && file.size) data.file_path = await uploadDoc('doclib', file);
+    if (id) { const r = await sb.from('department_docs').update(data).eq('id', id); if (r.error) throw r.error; }
+    else { const r = await sb.from('department_docs').insert({ ...data, uploaded_by: S.me ? S.me.id : null }); if (r.error) throw r.error; }
+    MS.pop(); drawModal(); toast('Document saved', 'ok'); loadAll();
+  } catch (e) { toast('Could not save: ' + ((e && e.message) || String(e)), 'bad'); if (btn) btn.disabled = false; }
+}
+async function deleteDoc(id) {
+  if (!window.confirm('Delete this document? This cannot be undone.')) return;
+  if (MS.length) { MS.length = 0; drawModal(); }
+  const r = await sb.from('department_docs').delete().eq('id', id);
+  if (r.error) { toast('Could not delete: ' + r.error.message, 'bad'); return; }
+  toast('Document deleted', 'ok'); loadAll();
+}
+
 /* ---------- rendering ---------- */
 function renderTabs() {
   const el = $('#tabs'), who = $('#who');
@@ -2096,7 +2147,7 @@ function renderTabs() {
   const T = (k, l) => `<button data-action="tab" data-tab="${k}"${S.tab === k ? ' aria-current="page"' : ''}>${l}</button>`;
   const showMem = S.perms.view_roster || S.perms.manage_members;
   const showApp = S.perms.view_apparatus;
-  el.innerHTML = T('home', 'Home') + (S.me ? T('events', 'Events') + T('board', 'Board') + T('duties', 'Duties') : '') + (showApp ? T('rigs', 'Apparatus') + T('equipment', 'Equipment') : '') + (showMem ? T('members', 'Members') : '') + (S.perms.post_messages ? T('msgs', 'Messages') : '') + (S.perms.admin_setup ? T('records', 'Records') : '');
+  el.innerHTML = T('home', 'Home') + (S.me ? T('events', 'Events') + T('board', 'Board') + T('duties', 'Duties') + T('docs', 'Documents') : '') + (showApp ? T('rigs', 'Apparatus') + T('equipment', 'Equipment') : '') + (showMem ? T('members', 'Members') : '') + ((S.perms.view_roster || S.perms.manage_training) ? T('training', 'Training') : '') + (S.perms.post_messages ? T('msgs', 'Messages') : '') + (S.perms.admin_setup ? T('records', 'Records') : '');
   who.innerHTML = `<button class="btn sm" data-action="signout">Sign out</button>`;
 }
 function render() {
@@ -2114,8 +2165,10 @@ function render() {
   if (tab === 'events' && !S.me) tab = 'home';
   if (tab === 'board' && !S.me) tab = 'home';
   if (tab === 'duties' && !S.me) tab = 'home';
+  if (tab === 'docs' && !S.me) tab = 'home';
   if (tab === 'msgs' && !S.perms.post_messages) tab = 'home';
-  v.innerHTML = shell(tab === 'members' ? membersView() : tab === 'rigs' ? (S.rigId ? rigDetail(S.rigId) : rigsView()) : tab === 'equipment' ? equipmentView() : tab === 'records' ? recordsView() : tab === 'events' ? eventsView() : tab === 'board' ? messageBoardRoute() : tab === 'msgs' ? msgsView() : tab === 'duties' ? dutiesView() : homeView());
+  if (tab === 'training' && !(S.perms.view_roster || S.perms.manage_training)) tab = 'home';
+  v.innerHTML = shell(tab === 'members' ? membersView() : tab === 'rigs' ? (S.rigId ? rigDetail(S.rigId) : rigsView()) : tab === 'equipment' ? equipmentView() : tab === 'records' ? recordsView() : tab === 'events' ? eventsView() : tab === 'board' ? messageBoardRoute() : tab === 'msgs' ? msgsView() : tab === 'duties' ? dutiesView() : tab === 'training' ? trainingsView() : tab === 'docs' ? docsView() : homeView());
   renderTabs();
   drawModal();
 }
@@ -2181,7 +2234,10 @@ async function loadAll(isRetry) {
       const [du, dl] = await Promise.all([sb.from('duties').select('*'), sb.from('duty_log').select('*')]);
       for (const r of [du, dl]) if (r.error) throw r.error;
       S.duties = du.data || []; S.dutyLog = dl.data || [];
-    } else { S.events = []; S.signups = []; S.eventAttendanceRows = []; S.threads = []; S.replies = []; S.boardReads = []; S.duties = []; S.dutyLog = []; }
+      const dc = await sb.from('department_docs').select('*').order('title');
+      if (dc.error) throw dc.error;
+      S.docs = dc.data || [];
+    } else { S.events = []; S.signups = []; S.eventAttendanceRows = []; S.threads = []; S.replies = []; S.boardReads = []; S.duties = []; S.dutyLog = []; S.docs = []; }
     if (S.perms.view_roster || S.perms.manage_training) {
       const [tr, at] = await Promise.all([sb.from('trainings').select('*').order('date', { ascending: false }), sb.from('training_attendance').select('*')]);
       for (const r of [tr, at]) if (r.error) throw r.error;
@@ -2284,6 +2340,7 @@ document.addEventListener('submit', async e => {
   if (e.target.id === 'f-oos') { e.preventDefault(); saveOOS(e.target); return; }
   if (e.target.id === 'f-ret') { e.preventDefault(); saveRetire(e.target); return; }
   if (e.target.id === 'f-setpw') { e.preventDefault(); saveNewPassword(e.target); return; }
+  if (e.target.id === 'f-doclib') { e.preventDefault(); saveDocForm(e.target); return; }
   if (e.target.id !== 'f-signin') return;
   e.preventDefault();
   const fd = new FormData(e.target), btn = e.target.querySelector('button[type=submit]');
