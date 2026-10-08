@@ -2095,7 +2095,7 @@ async function markDutyDone(id) {
 }
 
 /* ---------- department documents (SOGs, SDS sheets, bylaws) ---------- */
-const DOC_CATS = [['sog', 'SOGs'], ['sds', 'SDS sheets'], ['bylaws', 'Bylaws'], ['other', 'Other']];
+const DOC_CATS = [['sog', 'SOGs'], ['sds', 'SDS sheets'], ['preplans', 'Pre-plans'], ['bylaws', 'Bylaws'], ['other', 'Other']];
 const DOC_CAT_LABEL = Object.fromEntries(DOC_CATS);
 function docsView() {
   const f = S.docFilter || 'all';
