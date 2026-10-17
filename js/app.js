@@ -380,7 +380,7 @@ function memberCard(m) {
   const rows = canSee ? reqRows(m) : [], bad = rows.filter(needsAttn).length, soon = rows.filter(x => x.state === 'soon').length;
   const comp = !canSee || m.status === 'inactive' ? '' : !rows.length ? chip('No requirements') : bad ? chip(bad + ' overdue or missing', 'bad') : soon ? chip(soon + ' due soon', 'warn') : chip('All current', 'ok');
   const rank = esc(rankOf(m));
-  return `<div class="li${m.status === 'inactive' ? ' off' : ''}"><div class="t"><button class="btn ghost" style="padding:0;min-height:0;justify-content:flex-start;font-weight:600;color:var(--ink);text-align:left" data-action="mem-open" data-id="${esc(m.id)}">${esc(m.name)}</button><span class="muted sm">${rank}${rank && m.category ? ' -- ' : ''}${esc(m.category || (rank ? '' : 'No category'))}</span></div><div class="acts">${m.status === 'inactive' ? chip('Inactive', 'bad') : ''}${probChip(m)}${comp}</div></div>`;
+  return `<div class="li${m.status === 'inactive' ? ' off' : ''}"><div class="t"><button class="btn ghost" style="padding:0;min-height:0;justify-content:flex-start;font-weight:600;color:var(--ink);text-align:left" data-action="mem-open" data-id="${esc(m.id)}">${esc(m.name)}</button><span class="muted sm">${rank}${rank && m.category ? ' -- ' : ''}${esc(m.category || (rank ? '' : 'No category'))}</span></div><div class="acts">${m.status === 'inactive' ? chip('Inactive', 'bad') : ''}${m.in_district === false ? chip('Out of district') : ''}${probChip(m)}${comp}</div></div>`;
 }
 function memList() {
   const q = S.q.trim().toLowerCase();
@@ -389,7 +389,9 @@ function memList() {
 }
 function rosterView() {
   const active = S.members.filter(m => m.status !== 'inactive');
-  return `<div class="rc-chips" style="margin-bottom:12px">${chip(active.length + ' active')}${CATS.map(c => chip(c + ' ' + active.filter(m => m.category === c).length)).join('')}</div>
+  const inD = active.filter(m => m.in_district !== false).length, outD = active.length - inD;
+  const pct = active.length ? Math.round((inD / active.length) * 100) : 0;
+  return `<div class="rc-chips" style="margin-bottom:12px">${chip(active.length + ' active')}${chip(`${inD} in-district, ${outD} out (${pct}% in)`)}${CATS.map(c => chip(c + ' ' + active.filter(m => m.category === c).length)).join('')}</div>
     <div class="filters" style="grid-template-columns:1fr"><label class="f"><span>Search</span><input id="mem-q" type="search" value="${esc(S.q)}" placeholder="Name or rank"></label></div>
     <div id="mem-list">${memList()}</div>`;
 }
@@ -415,7 +417,7 @@ function memSheet(id) {
   const rows = canSee ? reqRows(m) : [];
   const myTrainings = canSee ? S.trainings.filter(t => (D.attendance[t.id] || []).includes(m.id)).sort((a, b) => (b.date || '').localeCompare(a.date || '')) : [];
   return `<div class="sheet-h"><div><h2>${esc(m.name)}</h2></div><button class="x" data-action="m-close" aria-label="Close">×</button></div>
-    <div class="sheet-b"><div class="rc-chips" style="margin-bottom:12px">${chip(m.category || 'No category')}${rankOf(m) ? chip(rankOf(m)) : ''}${probChip(m)}</div>
+    <div class="sheet-b"><div class="rc-chips" style="margin-bottom:12px">${chip(m.category || 'No category')}${rankOf(m) ? chip(rankOf(m)) : ''}${chip(m.in_district === false ? 'Out of district' : 'In district')}${probChip(m)}</div>
       ${m.joined || probInfo(m) ? `<div class="sm muted" style="margin:-4px 0 12px">${m.joined ? 'Joined ' + esc(fmt(m.joined)) + (tenure(m.joined) ? ' (' + esc(tenure(m.joined)) + '). ' : '. ') : ''}${esc(probLine(m))}</div>` : ''}
       <div class="sec" style="margin-top:0"><h3>Requirements</h3></div>
       <div class="card list">${rows.length ? rows.map(x => reqLine(x, m.id)).join('') : `<div class="empty">${canSee ? 'Nothing is required yet.' : 'You can see the directory but not training records.'}</div>`}</div>
@@ -467,6 +469,7 @@ function memberFormHtml(m, priv, access) {
         <label class="f" data-prob-wrap hidden><span>Probation ends (optional)</span><input name="probation_end" type="date" value="${esc(x.probation_end || '')}"></label>
       </div>
       <div class="muted sm" style="margin-top:-6px">Titled Probationary? They become Firefighters automatically ${probMonths()} months after the date joined. Use "Probation ends" only to extend or shorten one person.</div>
+      <label class="f"><span>Residence</span><select name="district"><option value="in"${x.in_district !== false ? ' selected' : ''}>In district</option><option value="out"${x.in_district === false ? ' selected' : ''}>Out of district</option></select></label>
       ${m ? `<label class="f"><span>Status</span><select name="status"><option value="active"${x.status !== 'inactive' ? ' selected' : ''}>Active</option><option value="inactive"${x.status === 'inactive' ? ' selected' : ''}>Inactive</option></select></label>` : ''}
       <label class="f"><span>NYS training ID</span><input name="nys_id" value="${esc((priv && priv.nys_id) || '')}" placeholder="Used on state training records"></label>
       <label class="f"><span>Role</span><select name="role">${[['admin', 'Administrator'], ['officer', 'Officer'], ['member', 'Member'], ['custom', 'Custom']].map(([k, l]) => `<option value="${k}"${roleSel === k ? ' selected' : ''}>${l}</option>`).join('')}</select></label>
@@ -507,15 +510,16 @@ async function saveMemberForm(form) {
   const status = id ? (fd.get('status') || 'active') : 'active';
   const nysId = String(fd.get('nys_id') || '').trim();
   const role = fd.get('role');
+  const inDistrict = fd.get('district') !== 'out';
   const perms = Object.fromEntries(PERM_KEYS.map(k => [k, !!fd.get('perm_' + k)]));
   const btn = form.querySelector('button[type=submit]'); if (btn) btn.disabled = true;
   try {
     let mid = id;
     if (id) {
-      const r = await sb.from('members').update({ name, title, category, joined, probation_end: probEndVal, status }).eq('id', id);
+      const r = await sb.from('members').update({ name, title, category, joined, probation_end: probEndVal, status, in_district: inDistrict }).eq('id', id);
       if (r.error) throw r.error;
     } else {
-      const r = await sb.from('members').insert({ name, title, category, joined, probation_end: probEndVal, status: 'active' }).select('id').single();
+      const r = await sb.from('members').insert({ name, title, category, joined, probation_end: probEndVal, status: 'active', in_district: inDistrict }).select('id').single();
       if (r.error) throw r.error;
       mid = r.data.id;
     }
@@ -1325,9 +1329,9 @@ async function exportMembers() {
     if (priv.error) throw priv.error; if (access.error) throw access.error;
     const privById = Object.fromEntries((priv.data || []).map(p => [p.member_id, p]));
     const accById = Object.fromEntries((access.data || []).map(a => [a.member_id, a]));
-    const rows = [['Name', 'NYS training ID', 'Rank', 'Category', 'Role', 'Status', 'Joined']];
+    const rows = [['Name', 'NYS training ID', 'Rank', 'Category', 'Role', 'Status', 'Joined', 'Residence']];
     for (const m of S.members.slice().sort((a, b) => a.name.localeCompare(b.name)))
-      rows.push([m.name, (privById[m.id] || {}).nys_id || '', rankOf(m), m.category, roleLabelOf(effPerms(accById[m.id])), m.status, m.joined]);
+      rows.push([m.name, (privById[m.id] || {}).nys_id || '', rankOf(m), m.category, roleLabelOf(effPerms(accById[m.id])), m.status, m.joined, m.in_district === false ? 'Out of district' : 'In district']);
     downloadText(`members-${today()}.csv`, csvOf(rows));
     toast('Export ready', 'ok');
   } catch (e) { toast('Could not export: ' + ((e && e.message) || String(e)), 'bad'); }
