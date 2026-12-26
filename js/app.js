@@ -125,10 +125,10 @@ function toast(msg, kind) {
 
 /* ---------- permissions (the database enforces these; this only decides what to show) ---------- */
 const CATS = ['Interior Firefighter', 'Exterior Firefighter', 'Fire Police', 'Pump/Apparatus Operator', 'Administrative Member', 'Exempt Member'];
-const PERM_KEYS = ['view_apparatus', 'run_checks', 'edit_equipment', 'log_inspections', 'view_roster', 'manage_training', 'post_messages', 'manage_members', 'manage_events', 'log_incidents', 'admin_setup'];
+const PERM_KEYS = ['view_apparatus', 'run_checks', 'edit_equipment', 'log_inspections', 'view_roster', 'manage_training', 'post_messages', 'manage_members', 'manage_events', 'log_incidents', 'run_sheet', 'admin_setup'];
 const PRESET = {
   admin: PERM_KEYS.slice(),
-  officer: ['view_apparatus', 'run_checks', 'edit_equipment', 'log_inspections', 'view_roster', 'manage_training', 'post_messages', 'log_incidents', 'manage_events'],
+  officer: ['view_apparatus', 'run_checks', 'edit_equipment', 'log_inspections', 'view_roster', 'manage_training', 'post_messages', 'log_incidents', 'manage_events', 'run_sheet'],
   member: ['view_apparatus']
 };
 const RANKS = ['Chief', '1st Assistant Chief', '2nd Assistant Chief', '3rd Assistant Chief', 'Captain', 'Lieutenant', 'Firefighter', 'Probationary', 'Fire police', 'President', 'Vice President', 'Secretary', 'Treasurer', 'Commissioner'];
@@ -143,6 +143,7 @@ const PERMS = [
   ['manage_members', 'Add members, set roles and permissions, manage requirements'],
   ['manage_events', 'Create and edit events, and sign other members up'],
   ['log_incidents', 'Prepare incident reports from CAD emails for NERIS'],
+  ['run_sheet', 'Fill out run sheets (a station account gets only this)'],
   ['admin_setup', 'Edit the base checklist, archive rigs, delete records, export data']
 ];
 function roleKeyOf(perms) {
@@ -205,11 +206,12 @@ function resetState() {
   S.threads = []; S.replies = []; S.boardReads = []; S.brdBoard = null; S.brdThread = null;
   S.apptests = []; S.apptestResults = []; S.duties = []; S.dutyLog = [];
   S.docs = []; S.docFilter = 'all';
+  S.runs = []; S.runsError = ''; S.runDraft = null; S.runYear = ''; S.kiosk = false; S.stationMems = []; S.runSaving = false;
   D = { latest: {}, memById: {} }; MS.length = 0;
 }
 
 function derive() {
-  D.memById = Object.fromEntries(S.members.map(m => [m.id, m]));
+  D.memById = Object.fromEntries(S.members.concat(S.stationMems || []).map(m => [m.id, m]));
   D.latest = {};
   for (const r of S.records) {
     const c = (D.latest[r.member_id] = D.latest[r.member_id] || {}), cur = c[r.requirement_id];
@@ -1287,7 +1289,22 @@ const RIGACTIONS = {
   'doclib-edit': el => { const d = S.docs.find(x => x.id === el.dataset.id); if (d) { if (MS.length) MS.pop(); MS.push(() => docFormHtml(d)); drawModal(); } },
   'doclib-delete': el => deleteDoc(el.dataset.id),
   'duty-done': el => { markDutyDone(el.dataset.id); },
-  'tab-more': () => { MS.push(() => moreSheet()); drawModal(); }
+  'tab-more': () => { MS.push(() => moreSheet()); drawModal(); },
+  'run-new': () => { S.runDraft = runToDraft(null); render(); window.scrollTo(0, 0); },
+  'run-open': el => { const r = S.runs.find(x => x.id === el.dataset.id); if (!r) return; if (canEditRun(r)) { S.runDraft = runToDraft(r); render(); window.scrollTo(0, 0); } else { MS.push(() => runDetailSheet(r)); drawModal(); } },
+  'run-cancel': () => { S.runDraft = null; render(); window.scrollTo(0, 0); },
+  'run-delete': el => deleteRun(el.dataset.id),
+  'run-now': el => { const i = document.querySelector('#f-run [name="' + el.dataset.k + '"]'); if (i) { i.value = nowHM(); runCapture(); } },
+  'run-place': el => { const p = RUN_PLACES[+el.dataset.i]; if (!p) return; runSetField('location', p[1]); if (p[2]) { runSetField('call_type', p[2]); const b = document.getElementById('rs-fire'); if (b) b.hidden = p[2] !== 'structure_fire'; } runCapture(); },
+  'run-pick': el => { const p = RUN_SUG[+el.dataset.i]; if (!p) return; runSetField('location', p.label); if (p.town) runSetField('town', p.town); const f = document.getElementById('f-run'); if (f) { if (f.elements.address && !f.elements.address.value) f.elements.address.value = p.street; if (f.elements.city_state_zip && !f.elements.city_state_zip.value) f.elements.city_state_zip.value = p.csz; } RUN_SUG = []; const b = document.getElementById('run-sug'); if (b) b.innerHTML = ''; runCapture(); },
+  'run-mem-none': () => { document.querySelectorAll('#f-run input[name=mem]').forEach(x => x.checked = false); runCapture(); runCountUpdate(); },
+  'run-year': el => { S.runYear = el.dataset.y; render(); },
+  'run-export': el => exportRuns(el.dataset.y),
+  'run-export-att': el => exportRunAttendance(el.dataset.y),
+  'kiosk-enter': () => { S.kiosk = true; S.runDraft = null; render(); window.scrollTo(0, 0); },
+  'kiosk-exit': () => { S.kiosk = false; S.runDraft = null; render(); window.scrollTo(0, 0); },
+  'kiosk-admin': async () => { await sb.auth.signOut(); },
+  'mem-edit-station': el => openMemberForm(el.dataset.id)
 };
 
 /* ---------- records: exports and the change log ---------- */
@@ -1336,13 +1353,42 @@ async function exportMembers() {
     toast('Export ready', 'ok');
   } catch (e) { toast('Could not export: ' + ((e && e.message) || String(e)), 'bad'); }
 }
+// A training or event can satisfy several requirements at once (an 8-hour OSHA
+// class that also covers sexual harassment, say). They're kept in
+// satisfies_requirement_ids; the old single satisfies_requirement_id column is
+// only read as a fallback for rows saved before the array existed.
+function satIds(x) {
+  if (!x) return [];
+  if (Array.isArray(x.satisfies_requirement_ids)) return x.satisfies_requirement_ids;
+  return x.satisfies_requirement_id ? [x.satisfies_requirement_id] : [];
+}
+function satReqs(x) { const have = new Set(satIds(x)); return S.reqs.filter(r => have.has(r.id)).sort((a, b) => (a.sort || 0) - (b.sort || 0)); }
+function satNames(x) { return satReqs(x).map(r => r.name).join(', '); }
+function reqChecklist(x) {
+  const have = new Set(satIds(x));
+  const reqs = S.reqs.slice().sort((a, b) => (a.sort || 0) - (b.sort || 0));
+  return reqs.length ? `<div class="aud">${reqs.map(r => `<label class="chk"><input type="checkbox" name="req" value="${esc(r.id)}"${have.has(r.id) ? ' checked' : ''}><span>${esc(r.name)}</span></label>`).join('')}</div>` : '<span class="muted sm">No requirements set up yet.</span>';
+}
+// When an edit adds a requirement to a training/event that already has people
+// marked present, offer to record the new requirement for them too -- otherwise
+// only people marked after the edit would get it.
+async function backfillSat(kind, row, newIds) {
+  const old = new Set(satIds(row)), added = newIds.filter(i => !old.has(i));
+  const present = (kind === 'training' ? D.attendance : D.evAttendance)[row.id] || [];
+  if (!added.length || !present.length) return;
+  const names = S.reqs.filter(r => added.includes(r.id)).map(r => r.name).join(', ');
+  if (!window.confirm(`${present.length} ${plural(present.length, 'person', 'people')} already marked present. Also record ${names} as completed for ${present.length === 1 ? 'them' : 'all of them'}, dated ${fmt(row.date)}?`)) return;
+  const label = (kind === 'training' ? 'Training: ' : 'Event: ') + row.title;
+  const recs = present.flatMap(member_id => added.map(requirement_id => ({ member_id, requirement_id, done_on: row.date, due_on: null, approx: false, result: 'Pass', notes: label, recorded_by: S.me ? S.me.id : null })));
+  const rr = await sb.from('member_records').insert(recs);
+  if (rr.error) toast('Saved, but could not record for the earlier attendees: ' + rr.error.message, 'bad');
+}
 function exportTrainings() {
   const rows = [['Date', 'Title', 'Hours', 'Instructor', 'Topic', 'Satisfies', 'Attendees', 'Notes']];
   const reqById = REQ_FREQ_LOOKUP();
   for (const t of S.trainings.slice().sort((a, b) => (a.date || '').localeCompare(b.date || ''))) {
     const names = (D.attendance[t.id] || []).map(mid => (D.memById[mid] || {}).name).filter(Boolean).sort((a, b) => a.localeCompare(b));
-    const rq = t.satisfies_requirement_id ? reqById[t.satisfies_requirement_id] : null;
-    rows.push([t.date, t.title, t.hours, t.instructor, t.topic, rq ? rq.name : '', names.join('; '), t.notes]);
+    rows.push([t.date, t.title, t.hours, t.instructor, t.topic, satNames(t), names.join('; '), t.notes]);
   }
   downloadText(`training-${today()}.csv`, csvOf(rows));
 }
@@ -1578,12 +1624,12 @@ function evDetailSheet(id) {
       <div class="who">${rows.length ? rows.map(x => { const mm = D.memById[x.member_id]; return `<span class="chip${x.member_id === (m && m.id) ? ' ok' : ''}">${esc(mm ? mm.name : '?')}${mgr && !past ? `<button aria-label="Remove ${esc(mm ? mm.name : '')}" data-action="ev-remove" data-event="${esc(id)}" data-member="${esc(x.member_id)}">×</button>` : ''}</span>`; }).join('') : '<span class="muted sm">Nobody yet</span>'}</div>
       ${action ? `<div class="row">${action}</div>` : ''}</div>`;
   }).join('');
-  const satRq = e.satisfies_requirement_id ? S.reqs.find(r => r.id === e.satisfies_requirement_id) : null;
+  const satRqs = satReqs(e), satLabel = satRqs.map(r => r.name).join(', ');
   const attNames = (D.evAttendance[id] || []).map(mid => (D.memById[mid] || {}).name).filter(Boolean).sort((a, b) => a.localeCompare(b));
-  const body = `<div class="rc-chips" style="margin-bottom:10px">${chip(e.category || 'Event')}${e.cancelled ? chip('Cancelled', 'bad') : past ? chip('Past') : ''}${mine && !e.cancelled ? chip('You are signed up', 'ok') : ''}${satRq ? chip('Satisfies ' + satRq.name) : ''}</div>
+  const body = `<div class="rc-chips" style="margin-bottom:10px">${chip(e.category || 'Event')}${e.cancelled ? chip('Cancelled', 'bad') : past ? chip('Past') : ''}${mine && !e.cancelled ? chip('You are signed up', 'ok') : ''}${satRqs.map(r => chip('Satisfies ' + r.name)).join('')}</div>
     <div class="card pad stack" style="gap:4px"><b>${esc(evWhen(e))}</b>${e.location ? `<span>${esc(e.location)}</span>` : ''}${e.description ? `<span class="muted" style="white-space:pre-wrap;margin-top:6px">${esc(e.description)}</span>` : ''}</div>
     ${!m && !mgr ? '<div class="banner" style="margin-top:10px">Your sign-in is not linked to a member record, so you cannot sign up yet. Ask an administrator to link it.</div>' : ''}
-    ${S.perms.manage_training ? `<div class="card pad stack" style="gap:8px;margin-top:10px"><div class="spread"><b>Attendance</b><button class="btn sm" data-action="ev-att" data-id="${esc(id)}">Take attendance</button></div>${satRq ? `<span class="muted sm">Attending completes ${esc(satRq.name)} for them.</span>` : ''}<div class="who">${attNames.length ? attNames.map(n => `<span class="chip">${esc(n)}</span>`).join('') : '<span class="muted sm">Nobody marked present yet.</span>'}</div></div>` : ''}
+    ${S.perms.manage_training ? `<div class="card pad stack" style="gap:8px;margin-top:10px"><div class="spread"><b>Attendance</b><button class="btn sm" data-action="ev-att" data-id="${esc(id)}">Take attendance</button></div>${satRqs.length ? `<span class="muted sm">Attending completes ${esc(satLabel)} for them.</span>` : ''}<div class="who">${attNames.length ? attNames.map(n => `<span class="chip">${esc(n)}</span>`).join('') : '<span class="muted sm">Nobody marked present yet.</span>'}</div></div>` : ''}
     <div class="sec"><h3>Who is needed</h3></div><div class="stack">${slots || '<div class="card empty">No signup slots for this event.</div>'}</div>`;
   const foot = `<button class="btn" data-action="m-close">Close</button>${mgr ? `<button class="btn" data-action="copy" data-v="${esc(evText(e))}">Copy list</button>${!past && !e.cancelled ? `<button class="btn" data-action="ev-addwho" data-id="${esc(id)}">Add someone</button>` : ''}<button class="btn primary" data-action="ev-edit" data-id="${esc(id)}">Edit</button>` : ''}`;
   return sheet(esc(e.title), body, foot);
@@ -1591,11 +1637,11 @@ function evDetailSheet(id) {
 function evAttendanceSheet(id) {
   const e = S.events.find(x => x.id === id);
   if (!e) return sheet('Event', '<div class="empty">This event no longer exists.</div>', '<button class="btn" data-action="m-close">Close</button>');
-  const rq = e.satisfies_requirement_id ? S.reqs.find(r => r.id === e.satisfies_requirement_id) : null;
+  const rqLabel = satNames(e);
   const attended = new Set(D.evAttendance[id] || []);
   const signedUp = new Set(Object.keys(evPeople(id)));
   const list = S.members.filter(m => m.status !== 'inactive').sort((a, b) => (signedUp.has(b.id) - signedUp.has(a.id)) || a.name.localeCompare(b.name));
-  const body = `${rq ? `<p class="muted sm">Checking someone here records their ${esc(rq.name)} as done, dated to this event.</p>` : ''}
+  const body = `${rqLabel ? `<p class="muted sm">Checking someone here records their ${esc(rqLabel)} as done, dated to this event.</p>` : ''}
     <div class="card list">${list.map(m => `<label class="li" style="cursor:pointer"><div class="t"><b>${esc(m.name)}</b><span class="muted sm">${esc(m.category || 'No category')}${signedUp.has(m.id) ? ', signed up' : ''}</span></div><input type="checkbox" class="ev-att" data-id="${esc(m.id)}"${attended.has(m.id) ? ' checked disabled' : ''} style="width:22px;height:22px;accent-color:var(--navy)"></label>`).join('')}</div>`;
   return sheet('Attendance', body, `<button class="btn" data-action="m-close">Close</button><button class="btn primary" data-action="ev-save-att" data-id="${esc(id)}">Save attendance</button>`, esc(e.title));
 }
@@ -1607,8 +1653,9 @@ async function saveEventAttendance(eventId) {
     const e = S.events.find(x => x.id === eventId);
     const rows = checked.map(member_id => ({ event_id: eventId, member_id }));
     const r = await sb.from('event_attendance').insert(rows); if (r.error) throw r.error;
-    if (e && e.satisfies_requirement_id) {
-      const recs = checked.map(member_id => ({ member_id, requirement_id: e.satisfies_requirement_id, done_on: e.date, due_on: null, approx: false, result: 'Pass', notes: 'Event: ' + e.title, recorded_by: S.me ? S.me.id : null }));
+    const reqIds = satReqs(e).map(r => r.id);
+    if (e && reqIds.length) {
+      const recs = checked.flatMap(member_id => reqIds.map(requirement_id => ({ member_id, requirement_id, done_on: e.date, due_on: null, approx: false, result: 'Pass', notes: 'Event: ' + e.title, recorded_by: S.me ? S.me.id : null })));
       const rr = await sb.from('member_records').insert(recs); if (rr.error) throw rr.error;
     }
     MS.pop(); drawModal(); toast(`Marked ${checked.length} present`, 'ok'); loadAll();
@@ -1632,8 +1679,8 @@ function evFormHtml(e) {
       <div class="two"><label class="f"><span>Starts</span><select name="start_time">${timeSelectOptions(x.start_time || '')}</select></label><label class="f"><span>Ends</span><select name="end_time">${timeSelectOptions(x.end_time || '')}</select></label></div>
       <label class="f"><span>Where</span><input name="location" value="${esc(x.location !== undefined ? x.location : 'Station 24')}"></label>
       <label class="f"><span>Details</span><textarea name="description" placeholder="What to bring, who to contact">${esc(x.description || '')}</textarea></label>
-      <label class="f"><span>If this is a training, it satisfies</span><select name="req"><option value="">Nothing in particular</option>${S.reqs.slice().sort((a, b) => (a.sort || 0) - (b.sort || 0)).map(r => `<option value="${esc(r.id)}"${x.satisfies_requirement_id === r.id ? ' selected' : ''}>${esc(r.name)}</option>`).join('')}</select></label>
-      <div class="muted sm" style="margin-top:-6px">Taking attendance at this event will then complete it for whoever actually showed up -- separately from who signed up ahead of time.</div>
+      <div class="f"><span>If this is a training, it satisfies</span>${reqChecklist(x)}</div>
+      <div class="muted sm" style="margin-top:-6px">Check as many as apply, or none. Taking attendance at this event will then complete each one for whoever actually showed up -- separately from who signed up ahead of time.</div>
       <div class="sec" style="margin:4px 0"><h3>Manpower</h3><span class="muted sm">Most events don't need this. Add a row only if you need people to sign up ahead of time.</span></div>
       <div id="slots" class="stack">${(x.slots || []).map(slotRowHtml).join('')}</div>
       <div><button type="button" class="btn sm" data-action="ev-slot-add">Add a row</button></div>
@@ -1665,7 +1712,7 @@ async function saveEvForm(form) {
   if (!fd.get('title').trim() || !fd.get('date')) { toast('Add a title and a date.', 'bad'); return; }
   evSaving = true;
   const slots = [...form.querySelectorAll('.slot-row')].map(r => ({ id: r.querySelector('[name=slot_id]').value || ('s' + Math.random().toString(36).slice(2)), label: (r.querySelector('[name=slot_label]').value || '').trim() || 'Any member', need: Math.max(1, Number(r.querySelector('[name=slot_need]').value) || 1), cats: [...r.querySelectorAll('[name=slot_cat]:checked')].map(c => c.value), req: r.querySelector('[name=slot_req]').value || '' }));
-  const data = { title: fd.get('title').trim(), category: (fd.get('category') || '').trim(), date: fd.get('date'), start_time: fd.get('start_time') || '', end_time: fd.get('end_time') || '', location: (fd.get('location') || '').trim(), description: (fd.get('description') || '').trim(), satisfies_requirement_id: fd.get('req') || null, slots };
+  const data = { title: fd.get('title').trim(), category: (fd.get('category') || '').trim(), date: fd.get('date'), start_time: fd.get('start_time') || '', end_time: fd.get('end_time') || '', location: (fd.get('location') || '').trim(), description: (fd.get('description') || '').trim(), satisfies_requirement_ids: fd.getAll('req'), satisfies_requirement_id: null, slots };
   const btn = form.querySelector('button[type=submit]'); if (btn) btn.disabled = true;
   try {
     if (id) {
@@ -1682,6 +1729,7 @@ async function saveEvForm(form) {
         evSaving = false; return;
       }
       const r = await sb.from('events').update(data).eq('id', id); if (r.error) throw r.error;
+      if (cur) await backfillSat('event', cur, data.satisfies_requirement_ids);
       let more = 0;
       if (fd.get('applyall') && cur && cur.series) {
         const { date: _d, ...rest } = data;
@@ -1729,21 +1777,20 @@ function trainingsView() {
   return `<div class="head-row"><h1>Training</h1>${S.perms.manage_training ? '<button class="btn primary" data-action="tr-new">Add a training</button>' : ''}</div>
     <div class="muted sm" style="margin:-8px 0 12px">Past trainings, topics covered and who attended.</div>
     <div class="card list">${list.length ? list.map(t => {
-      const n = (D.attendance[t.id] || []).length, rq = t.satisfies_requirement_id ? reqById[t.satisfies_requirement_id] : null;
-      return `<div class="li"><div class="t"><button class="btn ghost" style="padding:0;min-height:0;justify-content:flex-start;font-weight:600;color:var(--ink);text-align:left" data-action="tr-open" data-id="${esc(t.id)}">${esc(t.title)}</button><span class="muted sm">${esc(fmt(t.date))}${t.hours ? ', ' + t.hours + ' ' + plural(Number(t.hours), 'hour') : ''}${t.instructor ? ', taught by ' + esc(t.instructor) : ''}${rq ? '. Satisfies ' + esc(rq.name) : ''}</span></div><div class="acts">${chip(n + ' ' + plural(n, 'attendee'))}</div></div>`;
+      const n = (D.attendance[t.id] || []).length, rqNames = satNames(t);
+      return `<div class="li"><div class="t"><button class="btn ghost" style="padding:0;min-height:0;justify-content:flex-start;font-weight:600;color:var(--ink);text-align:left" data-action="tr-open" data-id="${esc(t.id)}">${esc(t.title)}</button><span class="muted sm">${esc(fmt(t.date))}${t.hours ? ', ' + t.hours + ' ' + plural(Number(t.hours), 'hour') : ''}${t.instructor ? ', taught by ' + esc(t.instructor) : ''}${rqNames ? '. Satisfies ' + esc(rqNames) : ''}</span></div><div class="acts">${chip(n + ' ' + plural(n, 'attendee'))}</div></div>`;
     }).join('') : '<div class="empty">No trainings logged yet.</div>'}</div>`;
 }
 function trFormHtml(t) {
   const x = t || { date: today() };
-  const reqs = S.reqs.slice().sort((a, b) => (a.sort || 0) - (b.sort || 0));
   return `<div class="sheet-h"><div><h2>${t ? 'Edit training' : 'Add a training'}</h2></div><button class="x" data-action="m-close" aria-label="Close">×</button></div>
     <div class="sheet-b"><form id="f-tr" class="form" data-id="${esc(x.id || '')}">
       <label class="f"><span>Title</span><input name="title" value="${esc(x.title || '')}" required placeholder="OSHA 8-hour refresher"></label>
       <div class="two"><label class="f"><span>Date</span><input name="date" type="date" value="${esc(x.date || today())}" required max="${today()}"></label><label class="f"><span>Hours</span><input name="hours" type="number" step="0.5" min="0" value="${esc(x.hours || '')}"></label></div>
       <label class="f"><span>Instructor</span><input name="instructor" value="${esc(x.instructor || '')}"></label>
       <label class="f"><span>Topic covered</span><textarea name="topic" placeholder="What the session covered">${esc(x.topic || '')}</textarea></label>
-      <label class="f"><span>This training satisfies</span><select name="req"><option value="">Nothing in particular</option>${reqs.map(r => `<option value="${esc(r.id)}"${x.satisfies_requirement_id === r.id ? ' selected' : ''}>${esc(r.name)}</option>`).join('')}</select></label>
-      <div class="muted sm" style="margin-top:-6px">If you choose one above, marking someone present will also record it as completed for them, dated to this training.</div>
+      <div class="f"><span>This training satisfies</span>${reqChecklist(x)}</div>
+      <div class="muted sm" style="margin-top:-6px">Check every requirement it covers -- an 8-hour OSHA class that also counts as sexual harassment training, for example. Marking someone present records each one you check as completed for them, dated to this training.</div>
       <label class="f"><span>Notes</span><textarea name="notes">${esc(x.notes || '')}</textarea></label>
     </form></div>
     <div class="sheet-f"><button class="btn" data-action="m-close">Cancel</button>${saveBtn('f-tr')}</div>`;
@@ -1751,10 +1798,10 @@ function trFormHtml(t) {
 async function saveTrForm(form) {
   const fd = new FormData(form), id = form.dataset.id || null;
   if (!fd.get('title').trim() || !fd.get('date')) { toast('Add a title and a date.', 'bad'); return; }
-  const data = { title: fd.get('title').trim(), date: fd.get('date'), hours: fd.get('hours') ? Number(fd.get('hours')) : null, instructor: (fd.get('instructor') || '').trim(), topic: (fd.get('topic') || '').trim(), satisfies_requirement_id: fd.get('req') || null, notes: (fd.get('notes') || '').trim() };
+  const data = { title: fd.get('title').trim(), date: fd.get('date'), hours: fd.get('hours') ? Number(fd.get('hours')) : null, instructor: (fd.get('instructor') || '').trim(), topic: (fd.get('topic') || '').trim(), satisfies_requirement_ids: fd.getAll('req'), satisfies_requirement_id: null, notes: (fd.get('notes') || '').trim() };
   const btn = form.querySelector('button[type=submit]'); if (btn) btn.disabled = true;
   try {
-    if (id) { const r = await sb.from('trainings').update(data).eq('id', id); if (r.error) throw r.error; }
+    if (id) { const cur = S.trainings.find(x => x.id === id); const r = await sb.from('trainings').update(data).eq('id', id); if (r.error) throw r.error; if (cur) await backfillSat('training', cur, data.satisfies_requirement_ids); }
     else { const r = await sb.from('trainings').insert({ ...data, created_by: S.me ? S.me.id : null }); if (r.error) throw r.error; }
     MS.pop(); drawModal(); toast('Training saved', 'ok'); loadAll();
   } catch (e) { toast('Could not save: ' + ((e && e.message) || String(e)), 'bad'); if (btn) btn.disabled = false; }
@@ -1762,12 +1809,12 @@ async function saveTrForm(form) {
 function trDetailSheet(id) {
   const t = S.trainings.find(x => x.id === id);
   if (!t) return sheet('Training', '<div class="empty">This training no longer exists.</div>', '<button class="btn" data-action="m-close">Close</button>');
-  const rq = t.satisfies_requirement_id ? S.reqs.find(r => r.id === t.satisfies_requirement_id) : null;
+  const rqLabel = satNames(t);
   const attended = new Set(D.attendance[t.id] || []);
   const list = S.members.filter(m => m.status !== 'inactive').sort((a, b) => a.name.localeCompare(b.name));
   const kv = (k, v) => v ? `<dt>${k}</dt><dd>${esc(v)}</dd>` : '';
-  const body = `<div class="card pad"><dl class="kv">${kv('Date', fmt(t.date))}${kv('Hours', t.hours)}${kv('Instructor', t.instructor)}${kv('Topic', t.topic)}${rq ? kv('Satisfies', rq.name) : ''}${kv('Notes', t.notes)}</dl></div>
-    <div class="sec"><h3>Attendance</h3><span class="muted sm">${attended.size} of ${list.length} marked present.${rq ? ' Checking someone here records their ' + esc(rq.name) + ' as done today.' : ''}</span></div>
+  const body = `<div class="card pad"><dl class="kv">${kv('Date', fmt(t.date))}${kv('Hours', t.hours)}${kv('Instructor', t.instructor)}${kv('Topic', t.topic)}${rqLabel ? kv('Satisfies', rqLabel) : ''}${kv('Notes', t.notes)}</dl></div>
+    <div class="sec"><h3>Attendance</h3><span class="muted sm">${attended.size} of ${list.length} marked present.${rqLabel ? ' Checking someone here records their ' + esc(rqLabel) + ' as done.' : ''}</span></div>
     <div class="card list">${list.map(m => `<label class="li" style="cursor:pointer"><div class="t"><b>${esc(m.name)}</b><span class="muted sm">${esc(m.category || 'No category')}</span></div><input type="checkbox" class="tr-att" data-id="${esc(m.id)}"${attended.has(m.id) ? ' checked disabled' : ''} style="width:22px;height:22px;accent-color:var(--navy)"></label>`).join('')}</div>`;
   const foot = `<button class="btn" data-action="m-close">Close</button>${S.perms.manage_training ? `<button class="btn" data-action="tr-edit" data-id="${esc(id)}">Edit</button><button class="btn primary" data-action="tr-save-att" data-id="${esc(id)}">Save attendance</button>` : ''}`;
   return sheet(esc(t.title), body, foot, fmt(t.date));
@@ -1780,8 +1827,9 @@ async function saveAttendance(trainingId) {
     const t = S.trainings.find(x => x.id === trainingId);
     const rows = checked.map(member_id => ({ training_id: trainingId, member_id }));
     const r = await sb.from('training_attendance').insert(rows); if (r.error) throw r.error;
-    if (t && t.satisfies_requirement_id) {
-      const recs = checked.map(member_id => ({ member_id, requirement_id: t.satisfies_requirement_id, done_on: t.date, due_on: null, approx: false, result: 'Pass', notes: 'Training: ' + t.title, recorded_by: S.me ? S.me.id : null }));
+    const reqIds = satReqs(t).map(r => r.id);
+    if (t && reqIds.length) {
+      const recs = checked.flatMap(member_id => reqIds.map(requirement_id => ({ member_id, requirement_id, done_on: t.date, due_on: null, approx: false, result: 'Pass', notes: 'Training: ' + t.title, recorded_by: S.me ? S.me.id : null })));
       const rr = await sb.from('member_records').insert(recs); if (rr.error) throw rr.error;
     }
     MS.pop(); drawModal(); toast(`Marked ${checked.length} present`, 'ok'); loadAll();
@@ -2151,6 +2199,269 @@ async function deleteDoc(id) {
 // sheet instead of all squeezing in at once, tiny and hard to tell apart.
 // TAB_OVERFLOW is rebuilt by renderTabs() on every render and read by the
 // "More" sheet, so the sheet always lists whatever didn't fit that time.
+/* ---------- run sheets (stage 18) ----------
+   Electronic version of the paper run sheet. Two ways in:
+   - the regular "Run Sheets" tab (officers and admins): list, reports, exports
+   - station screen: a stripped-down full-screen page for the station computer.
+     An account that has ONLY the run_sheet permission (and whose member title is
+     "Station") sees nothing else; it is hidden from the roster and ratios. */
+const STATION_TITLE = 'Station';
+const isStationMem = m => String((m && m.title) || '').trim().toLowerCase() === STATION_TITLE.toLowerCase();
+const RUN_TYPES = [
+  ['structure_fire', 'Structure fire'], ['vehicle_fire', 'Vehicle fire'], ['brush_fire', 'Brush / wildland fire'], ['other_fire', 'Other fire'],
+  ['fire_alarm', 'Fire alarm'], ['co_alarm', 'CO alarm / investigation'], ['hazmat', 'Gas leak / hazmat'],
+  ['mvc', 'Motor vehicle crash'], ['landing_zone', 'Landing zone (medical)'], ['ems', 'EMS assist'], ['rescue', 'Rescue'],
+  ['wires_down', 'Wires down / electrical'], ['public_service', 'Public service'], ['standby', 'Standby / cover'],
+  ['false_alarm', 'False alarm / cancelled'], ['other', 'Other']
+];
+const RUN_TYPE_LABEL = Object.fromEntries(RUN_TYPES);
+const RUN_UNITS = ['24-1-1', '24-1-2', '24-5-1', '24-3-1', '24-7-1'];
+const RUN_PROPS = [['roadway', 'Roadway / highway'], ['one_two_family', '1 or 2 family residence'], ['multi_family', 'Multiple family residence'], ['other', 'Other']];
+const RUN_PROP_LABEL = Object.fromEntries(RUN_PROPS);
+const RUN_TOWNS = ['Great Bend', 'Carthage', 'West Carthage', 'Champion', 'Wilna', 'Rutland', 'Watertown', 'Philadelphia', 'Theresa', 'Antwerp', 'Lyme', 'Pamelia', 'Le Ray', 'Rodman', 'Denmark'];
+// One-tap places: [button label, address text, call type to pre-select]
+const RUN_PLACES = [['Landing zone', '22075 Constitution Dr, Carthage, NY', 'landing_zone']];
+const RUN_EDIT_DAYS = 7;
+
+const normTime = s => { const d = String(s || '').replace(/\D/g, ''); if (!d) return ''; if (d.length < 3 || d.length > 4) return null; const p = d.padStart(4, '0'), h = +p.slice(0, 2), m = +p.slice(2); if (h > 23 || m > 59) return null; return p.slice(0, 2) + ':' + p.slice(2); };
+const nowHM = () => { const d = new Date(); return pad(d.getHours()) + ':' + pad(d.getMinutes()); };
+const runPeople = () => S.members.filter(m => m.status !== 'inactive').slice().sort((a, b) => a.name.localeCompare(b.name));
+const canSeeRuns = () => !!(S.perms.run_sheet || S.perms.view_roster || S.perms.admin_setup);
+const canWriteRuns = () => !!(S.perms.run_sheet || S.perms.admin_setup);
+const isStationOnly = () => !!(S.perms.run_sheet && PERM_KEYS.every(k => k === 'run_sheet' || !S.perms[k]));
+const inKiosk = () => !!(S.me && (isStationOnly() || S.kiosk));
+const canEditRun = r => !!(S.perms.admin_setup || (S.perms.run_sheet && (Date.now() - new Date(r.created_at).getTime()) < RUN_EDIT_DAYS * 864e5));
+
+function runToDraft(r) {
+  const d = Object.assign({ run_date: today(), incident_no: '', call_type: '', nature: '', alarm_time: '', t_di: '', t_en: '', t_as: '', t_cl: '', injuries_ff: 0, injuries_civ: 0, location: '', town: '', property_type: '', mutual_aid: false, occupant: '', address: '', city_state_zip: '', cause: '', origin: '', smoke_detectors: '', notes: '' }, r || {});
+  d.id = r ? r.id : null;
+  d.mem = ((r && r.responders) || []).map(x => x.id);
+  d.units = {};
+  for (const a of ((r && r.apparatus) || [])) d.units[a.unit] = { on: true, driver: a.driver_id || '', back: a.back || '', mileage: a.mileage || '', water: a.water || '', oil: a.oil || '' };
+  return d;
+}
+function runFromForm(form) {
+  const fd = new FormData(form), g = k => String(fd.get(k) == null ? '' : fd.get(k)).trim();
+  const d = { id: form.dataset.id || null, mem: fd.getAll('mem'), units: {}, mutual_aid: !!fd.get('mutual_aid'), notes: String(fd.get('notes') || '') };
+  for (const k of ['run_date', 'incident_no', 'call_type', 'nature', 'alarm_time', 't_di', 't_en', 't_as', 't_cl', 'injuries_ff', 'injuries_civ', 'location', 'town', 'property_type', 'occupant', 'address', 'city_state_zip', 'cause', 'origin', 'smoke_detectors']) d[k] = g(k);
+  RUN_UNITS.forEach((u, i) => { d.units[u] = { on: !!fd.get('u_' + i), driver: g('ud_' + i), back: g('ub_' + i), mileage: g('um_' + i), water: g('uw_' + i), oil: g('uo_' + i) }; });
+  return d;
+}
+// Keep what has been typed so a background refresh can't wipe a half-finished sheet.
+function runCapture() { const f = document.getElementById('f-run'); if (f) S.runDraft = runFromForm(f); }
+function runCountUpdate() { const c = document.getElementById('rs-count'), f = document.getElementById('f-run'); if (c && f) { const n = f.querySelectorAll('input[name=mem]:checked').length; c.textContent = n + ' ' + plural(n, 'member') + ' ticked'; } }
+
+function runFormView() {
+  const d = S.runDraft, people = runPeople(), sel = new Set(d.mem), editing = !!d.id;
+  const time = (k, label) => `<label class="f"><span>${label}</span><div class="rs-time"><input name="${k}" value="${esc(d[k])}" inputmode="numeric" maxlength="5" placeholder="HH:MM" autocomplete="off"><button type="button" class="btn sm" data-action="run-now" data-k="${k}">Now</button></div></label>`;
+  const opt = (type, name, val, label, on) => `<label class="rs-opt"><input type="${type}" name="${name}" value="${esc(val)}"${on ? ' checked' : ''}><span>${esc(label)}</span></label>`;
+  const roster = people.map(m => `<label class="rs-pick"><input type="checkbox" name="mem" value="${esc(m.id)}"${sel.has(m.id) ? ' checked' : ''}><span>${esc(m.name)}</span></label>`).join('');
+  const units = RUN_UNITS.map((u, i) => {
+    const a = d.units[u] || {};
+    return `<div class="rs-unit"><label class="rs-opt"><input type="checkbox" name="u_${i}"${a.on ? ' checked' : ''}><span>${esc(u)}</span></label>
+      <select name="ud_${i}" aria-label="Driver of ${esc(u)}"><option value="">Driver</option>${people.map(p => `<option value="${esc(p.id)}"${a.driver === p.id ? ' selected' : ''}>${esc(p.name)}</option>`).join('')}</select>
+      <input name="ub_${i}" value="${esc(a.back || '')}" placeholder="In service" inputmode="numeric" maxlength="5" aria-label="Back in service">
+      <input name="um_${i}" value="${esc(a.mileage || '')}" placeholder="Mileage" inputmode="decimal" aria-label="Mileage">
+      <input name="uw_${i}" value="${esc(a.water || '')}" placeholder="Water" aria-label="Water">
+      <input name="uo_${i}" value="${esc(a.oil || '')}" placeholder="Oil/coolant" aria-label="Oil and coolant"></div>`;
+  }).join('');
+  return `<div class="head-row"><h1>${editing ? 'Edit run sheet' : 'Run sheet'}</h1><span class="muted sm">FDID 23024</span></div>
+  <form id="f-run" class="form rs-form" data-id="${esc(d.id || '')}" autocomplete="off">
+    <div class="card pad stack">
+      <div class="two"><label class="f"><span>Date</span><input type="date" name="run_date" value="${esc(d.run_date)}" max="${today()}" required></label>
+        <label class="f"><span>Incident #</span><input name="incident_no" value="${esc(d.incident_no)}" placeholder="From CAD" inputmode="text"></label></div>
+      <label class="f"><span>Nature of call</span><select name="call_type" required><option value="">Choose…</option>${RUN_TYPES.map(([k, l]) => `<option value="${k}"${d.call_type === k ? ' selected' : ''}>${l}</option>`).join('')}</select></label>
+      <label class="f"><span>Details (optional)</span><input name="nature" value="${esc(d.nature)}" placeholder="What was found or done"></label>
+      <div class="rs-times">${time('alarm_time', 'Time')}${time('t_di', 'DI')}${time('t_en', 'EN')}${time('t_as', 'AS')}${time('t_cl', 'CL')}</div>
+    </div>
+    <div class="card pad stack"><h2>Location</h2>
+      <div class="rs-places">${RUN_PLACES.map((p, i) => `<button type="button" class="btn sm" data-action="run-place" data-i="${i}">${esc(p[0])}</button>`).join('')}</div>
+      <label class="f"><span>Incident location</span><input id="run-loc" name="location" value="${esc(d.location)}" placeholder="Start typing an address" autocomplete="off"></label>
+      <div id="run-sug" class="rs-sug"></div>
+      <label class="f"><span>Town of</span><input name="town" value="${esc(d.town)}" list="rs-towns" placeholder="Great Bend"></label>
+      <datalist id="rs-towns">${RUN_TOWNS.map(t => `<option value="${esc(t)}">`).join('')}</datalist>
+      <div class="f"><span>Property type</span><div class="rs-opts">${RUN_PROPS.map(([k, l]) => opt('radio', 'property_type', k, l, d.property_type === k)).join('')}</div></div>
+      <label class="rs-opt rs-ma"><input type="checkbox" name="mutual_aid"${d.mutual_aid ? ' checked' : ''}><span>Mutual aid (outside our district)</span></label>
+      <div class="two"><label class="f"><span>Firefighter injuries (#FF)</span><input type="number" name="injuries_ff" min="0" value="${esc(d.injuries_ff)}" inputmode="numeric"></label>
+        <label class="f"><span>Civilian injuries (#CIV)</span><input type="number" name="injuries_civ" min="0" value="${esc(d.injuries_civ)}" inputmode="numeric"></label></div>
+    </div>
+    <div id="rs-fire" class="card pad stack"${d.call_type === 'structure_fire' ? '' : ' hidden'}><h2>Structure fire only</h2>
+      <label class="f"><span>Occupant / owner</span><input name="occupant" value="${esc(d.occupant)}"></label>
+      <div class="two"><label class="f"><span>Address</span><input name="address" value="${esc(d.address)}"></label><label class="f"><span>City / State / Zip</span><input name="city_state_zip" value="${esc(d.city_state_zip)}"></label></div>
+      <div class="two"><label class="f"><span>Cause</span><input name="cause" value="${esc(d.cause)}"></label><label class="f"><span>Origin</span><input name="origin" value="${esc(d.origin)}"></label></div>
+      <div class="f"><span>Smoke detectors</span><div class="rs-opts">${[['yes', 'Yes'], ['no', 'No'], ['unknown', 'Unknown']].map(([k, l]) => opt('radio', 'smoke_detectors', k, l, d.smoke_detectors === k)).join('')}</div></div>
+    </div>
+    <div class="card pad stack"><h2>Apparatus</h2><p class="muted sm">Tick each unit that responded, then fill in what you know.</p>${units}</div>
+    <div class="card pad stack"><div class="spread"><h2>Responding members</h2><span class="chip" id="rs-count">${sel.size} ${plural(sel.size, 'member')} ticked</span></div>
+      <div class="rs-roster">${roster || '<div class="empty">No active members on the roster.</div>'}</div>
+      <div><button type="button" class="btn sm" data-action="run-mem-none">Clear all</button></div></div>
+    <div class="card pad stack"><label class="f"><span>Notes (optional)</span><textarea name="notes">${esc(d.notes)}</textarea></label></div>
+    <div class="rs-actions"><button type="button" class="btn" data-action="run-cancel">Cancel</button>${editing && S.perms.admin_setup ? `<button type="button" class="btn danger" data-action="run-delete" data-id="${esc(d.id)}">Delete</button>` : ''}<button class="btn primary rs-save" type="submit">Save run sheet</button></div>
+  </form>`;
+}
+
+async function saveRun(form) {
+  if (S.runSaving) return;
+  const d = runFromForm(form);
+  if (!d.run_date) { toast('Enter the date.', 'bad'); return; }
+  if (!d.call_type) { toast('Pick the nature of the call.', 'bad'); return; }
+  const times = {};
+  for (const k of ['alarm_time', 't_di', 't_en', 't_as', 't_cl']) { const v = normTime(d[k]); if (v === null) { toast('Times look like 14:32 or 1432.', 'bad'); return; } times[k] = v; }
+  if (!d.mem.length) { toast('Tick at least one responding member.', 'bad'); return; }
+  const apparatus = [];
+  for (const u of RUN_UNITS) {
+    const a = d.units[u]; if (!a || !a.on) continue;
+    const back = normTime(a.back); if (back === null) { toast('Check the in-service time for ' + u + '.', 'bad'); return; }
+    apparatus.push({ unit: u, driver_id: a.driver || null, driver: a.driver ? ((D.memById[a.driver] || {}).name || '') : '', back, mileage: a.mileage, water: a.water, oil: a.oil });
+  }
+  if (d.incident_no && S.runs.some(r => r.incident_no === d.incident_no && r.id !== d.id) && !window.confirm('Incident # ' + d.incident_no + ' is already on another run sheet. Save anyway?')) return;
+  const fire = d.call_type === 'structure_fire';
+  const row = {
+    run_date: d.run_date, incident_no: d.incident_no, call_type: d.call_type, nature: d.nature, ...times,
+    injuries_ff: Math.max(0, parseInt(d.injuries_ff, 10) || 0), injuries_civ: Math.max(0, parseInt(d.injuries_civ, 10) || 0),
+    location: d.location, town: d.town, property_type: d.property_type, mutual_aid: d.mutual_aid,
+    occupant: fire ? d.occupant : '', address: fire ? d.address : '', city_state_zip: fire ? d.city_state_zip : '', cause: fire ? d.cause : '', origin: fire ? d.origin : '', smoke_detectors: fire ? d.smoke_detectors : '',
+    responders: d.mem.map(id => ({ id, name: (D.memById[id] || {}).name || '' })), apparatus, notes: d.notes.trim()
+  };
+  const btn = form.querySelector('button[type=submit]'); if (btn) btn.disabled = true;
+  S.runSaving = true;
+  try {
+    const r = d.id ? await sb.from('runs').update(row).eq('id', d.id) : await sb.from('runs').insert(Object.assign({ entered_by: S.me.id }, row));
+    if (r.error) throw r.error;
+    S.runDraft = null;
+    await loadRuns();
+    toast('Run sheet saved', 'ok');
+    render(); window.scrollTo(0, 0);
+  } catch (e) {
+    toast('Could not save: ' + ((e && e.message) || String(e)), 'bad');
+    if (btn) btn.disabled = false;
+  }
+  S.runSaving = false;
+}
+async function loadRuns() {
+  if (!canSeeRuns()) { S.runs = []; return; }
+  const r = await sb.from('runs').select('*').order('run_date', { ascending: false }).order('created_at', { ascending: false });
+  if (r.error) { S.runsError = r.error.message; return; }
+  S.runsError = ''; S.runs = r.data || [];
+}
+async function deleteRun(id) {
+  const r = S.runs.find(x => x.id === id); if (!r) return;
+  if (!window.confirm('Delete the run sheet for ' + fmt(r.run_date) + (r.incident_no ? ' (#' + r.incident_no + ')' : '') + '? This cannot be undone.')) return;
+  const res = await sb.from('runs').delete().eq('id', id);
+  if (res.error) { toast('Could not delete: ' + res.error.message, 'bad'); return; }
+  S.runDraft = null; MS.length = 0; await loadRuns(); toast('Run sheet deleted', 'ok'); render();
+}
+
+/* address lookup: free OpenStreetMap search, biased toward the north country.
+   It is only a convenience -- if it is slow or offline the person just types. */
+let RUN_SUG = [], runSugTimer = null, runSugSeq = 0;
+function runPlaceFrom(x) {
+  const a = x.address || {};
+  const street = [a.house_number, a.road].filter(Boolean).join(' ');
+  const town = String(a.town || a.municipality || a.village || a.hamlet || a.city || '').replace(/^(Town|Village|City) of /i, '');
+  if (!street && !town) return null;
+  const state = String(a['ISO3166-2-lvl4'] || '').replace('US-', '') || 'NY';
+  const csz = [a.village || a.hamlet || a.town || a.city || town, [state, a.postcode].filter(Boolean).join(' ')].filter(Boolean).join(', ');
+  return { street, town, csz, label: [street, csz].filter(Boolean).join(', ') };
+}
+function runSuggest(q) {
+  clearTimeout(runSugTimer);
+  q = String(q || '').trim();
+  const box = document.getElementById('run-sug'); if (!box) return;
+  if (q.length < 4) { RUN_SUG = []; box.innerHTML = ''; return; }
+  runSugTimer = setTimeout(async () => {
+    const seq = ++runSugSeq;
+    try {
+      const url = 'https://nominatim.openstreetmap.org/search?format=jsonv2&addressdetails=1&limit=5&countrycodes=us&viewbox=-76.8,44.7,-74.4,43.2&q=' + encodeURIComponent(q);
+      const res = await fetch(url, { headers: { Accept: 'application/json' } });
+      if (!res.ok) throw new Error('lookup ' + res.status);
+      const data = await res.json();
+      if (seq !== runSugSeq) return;
+      RUN_SUG = (data || []).map(runPlaceFrom).filter(Boolean);
+      const b = document.getElementById('run-sug');
+      if (b) b.innerHTML = RUN_SUG.map((p, i) => `<button type="button" class="rs-sug-i" data-action="run-pick" data-i="${i}">${esc(p.label)}</button>`).join('');
+    } catch (e) { /* typing by hand still works */ }
+  }, 500);
+}
+function runSetField(name, val) { const el = document.querySelector('#f-run [name="' + name + '"]'); if (el) el.value = val; }
+
+/* ---------- run sheet screens ---------- */
+function runRow(r) {
+  const n = (r.responders || []).length;
+  return `<div class="li"><div class="t"><b>${fmt(r.run_date)}${r.incident_no ? ' · #' + esc(r.incident_no) : ''} · ${esc(RUN_TYPE_LABEL[r.call_type] || 'Other')}</b><span class="muted sm">${esc(r.location || r.town || 'No location')}${r.mutual_aid ? ' · Mutual aid' : ''} · ${n} ${plural(n, 'responder')}</span></div><div class="acts"><button class="btn sm" data-action="run-open" data-id="${esc(r.id)}">${canEditRun(r) ? 'Edit' : 'View'}</button></div></div>`;
+}
+function runDetailSheet(r) {
+  const line = (k, v) => v ? `<p style="margin:4px 0"><b>${esc(k)}:</b> ${esc(v)}</p>` : '';
+  const times = [['Time', r.alarm_time], ['DI', r.t_di], ['EN', r.t_en], ['AS', r.t_as], ['CL', r.t_cl]].filter(x => x[1]).map(x => x[0] + ' ' + x[1]).join(' · ');
+  const body = line('Nature', (RUN_TYPE_LABEL[r.call_type] || 'Other') + (r.nature ? ' -- ' + r.nature : '')) + line('Times', times) + line('Location', [r.location, r.town ? 'Town of ' + r.town : ''].filter(Boolean).join(', ')) +
+    line('Property', RUN_PROP_LABEL[r.property_type] || '') + line('District', r.mutual_aid ? 'Mutual aid' : 'In district') + line('Injuries', 'Firefighter ' + (r.injuries_ff || 0) + ', civilian ' + (r.injuries_civ || 0)) +
+    line('Occupant / owner', r.occupant) + line('Fire address', [r.address, r.city_state_zip].filter(Boolean).join(', ')) + line('Cause', r.cause) + line('Origin', r.origin) + line('Smoke detectors', r.smoke_detectors) +
+    line('Apparatus', (r.apparatus || []).map(a => a.unit + (a.driver ? ' (' + a.driver + ')' : '')).join(', ')) +
+    line('Responders (' + (r.responders || []).length + ')', (r.responders || []).map(x => x.name).join('; ')) + line('Notes', r.notes);
+  return sheet('Run sheet', body, '<button class="btn" data-action="m-close">Close</button>', esc(fmt(r.run_date) + (r.incident_no ? ' · #' + r.incident_no : '')));
+}
+
+function kioskView() {
+  if (S.runDraft) return runFormView();
+  const yr = String(new Date().getFullYear()), thisYear = S.runs.filter(r => (r.run_date || '').startsWith(yr)).length;
+  return `<div class="rs-hero"><div><h1>Station 24 run sheet</h1><p class="muted" style="margin:2px 0 0">${esc(fmt2(today()))} · ${thisYear} ${plural(thisYear, 'call')} so far in ${yr}</p></div>
+      <button class="btn primary rs-big" data-action="run-new">Fill out a run sheet</button></div>
+    ${S.runsError ? `<div class="banner">The run sheet database is not set up yet (${esc(S.runsError)}). Ask an administrator to run the stage 18 SQL.</div>` : ''}
+    <h2 style="margin:18px 0 8px">Recent run sheets</h2>
+    <div class="card list">${S.runs.length ? S.runs.slice(0, 12).map(runRow).join('') : '<div class="empty">No run sheets yet.</div>'}</div>
+    <div class="rs-foot">${S.kiosk ? '<button class="btn" data-action="kiosk-exit">Back to the full app</button>' : '<button class="btn" data-action="kiosk-admin">Administration sign-in</button>'}</div>`;
+}
+
+function runReportHtml(list, yr) {
+  const total = list.length;
+  if (!total) return `<div class="card pad"><div class="empty">No calls recorded for ${esc(yr)} yet.</div></div>`;
+  const ma = list.filter(r => r.mutual_aid).length, turnouts = list.reduce((s, r) => s + (r.responders || []).length, 0);
+  const types = {}; for (const r of list) { const t = types[r.call_type] = types[r.call_type] || { n: 0, ma: 0 }; t.n++; if (r.mutual_aid) t.ma++; }
+  const typeRows = Object.entries(types).sort((a, b) => b[1].n - a[1].n), maxT = typeRows[0][1].n;
+  const months = Array(12).fill(0); for (const r of list) months[+r.run_date.slice(5, 7) - 1]++;
+  const maxM = Math.max(...months, 1), MN = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+  const att = {}; for (const r of list) for (const x of (r.responders || [])) att[x.id] = (att[x.id] || 0) + 1;
+  const people = runPeople().map(m => ({ m, n: att[m.id] || 0 })).sort((a, b) => b.n - a.n || a.m.name.localeCompare(b.m.name));
+  const bar = (label, n, max, extra) => `<div class="rs-bar-row"><span>${esc(label)}</span><div class="rs-bar"><i style="width:${Math.round(n / max * 100)}%"></i></div><b>${n}${extra || ''}</b></div>`;
+  return `<div class="card pad stack"><h2>${esc(yr)} at a glance</h2>
+      <div class="rs-stats"><div><b>${total}</b><span>calls</span></div><div><b>${total - ma}</b><span>in district</span></div><div><b>${ma}</b><span>mutual aid</span></div><div><b>${(turnouts / total).toFixed(1)}</b><span>avg responders</span></div></div></div>
+    <div class="card pad stack"><h2>Calls by type</h2>${typeRows.map(([k, t]) => bar(RUN_TYPE_LABEL[k] || 'Other', t.n, maxT, t.ma ? ` <small class="muted">(${t.ma} MA)</small>` : '')).join('')}</div>
+    <div class="card pad stack"><h2>Calls by month</h2>${months.map((n, i) => bar(MN[i], n, maxM)).join('')}</div>
+    <div class="card pad stack"><h2>Member response</h2><p class="muted sm">Calls attended out of ${total}. Based on ticked responders on each run sheet.</p>
+      ${people.map(({ m, n }) => bar(m.name, n, total, ` <small class="muted">${Math.round(n / total * 100)}%</small>`)).join('')}</div>`;
+}
+
+function runsView() {
+  if (S.runDraft) return runFormView();
+  const thisYr = String(new Date().getFullYear());
+  const years = [...new Set(S.runs.map(r => r.run_date.slice(0, 4)).concat([thisYr]))].sort().reverse();
+  const yr = S.runYear && years.includes(S.runYear) ? S.runYear : years[0];
+  const list = S.runs.filter(r => r.run_date.startsWith(yr));
+  const station = S.stationMems || [];
+  return `<div class="head-row"><h1>Run sheets</h1><div class="acts">${canWriteRuns() ? '<button class="btn primary" data-action="run-new">New run sheet</button>' : ''}${S.perms.run_sheet ? '<button class="btn" data-action="kiosk-enter">Station screen</button>' : ''}</div></div>
+    ${S.runsError ? `<div class="banner">The run sheet database is not set up yet (${esc(S.runsError)}). Run <b>29_run_sheets.sql</b> in the Supabase SQL Editor.</div>` : ''}
+    <div class="subtabs">${years.map(y => `<button data-action="run-year" data-y="${y}"${y === yr ? ' aria-current="page"' : ''}>${y}</button>`).join('')}</div>
+    ${runReportHtml(list, yr)}
+    <div class="head-row" style="margin-top:18px"><h2>All calls in ${esc(yr)}</h2><div class="acts"><button class="btn sm" data-action="run-export" data-y="${yr}">Export calls (CSV)</button><button class="btn sm" data-action="run-export-att" data-y="${yr}">Export attendance (CSV)</button></div></div>
+    <div class="card list">${list.length ? list.map(runRow).join('') : '<div class="empty">Nothing here yet.</div>'}</div>
+    ${S.perms.admin_setup ? `<div class="card pad stack" style="margin-top:18px"><h2>Station account</h2>
+      <p class="muted sm">The station computer signs in with its own account that sees only the run sheet screen. Give the member the title <b>Station</b> and tick only “Fill out run sheets”. It is hidden from the roster and the in-district counts.</p>
+      ${station.length ? station.map(m => `<div class="li" style="padding:6px 0"><div class="t"><b>${esc(m.name)}</b><span class="muted sm">${m.user_id ? 'Signed-in account linked' : 'No sign-in linked yet'}</span></div><div class="acts"><button class="btn sm" data-action="mem-edit-station" data-id="${esc(m.id)}">Edit access</button></div></div>`).join('') : '<div class="muted sm">No station account yet.</div>'}</div>` : ''}`;
+}
+
+function exportRuns(yr) {
+  const list = S.runs.filter(r => r.run_date.startsWith(yr)).slice().reverse();
+  const rows = [['Date', 'Incident #', 'Nature of call', 'Details', 'Time', 'DI', 'EN', 'AS', 'CL', 'FF injuries', 'Civilian injuries', 'Location', 'Town of', 'Property type', 'District', 'Occupant/owner', 'Fire address', 'City/State/Zip', 'Cause', 'Origin', 'Smoke detectors', 'Apparatus', 'Responders (count)', 'Responders', 'Notes']];
+  for (const r of list) rows.push([r.run_date, r.incident_no, RUN_TYPE_LABEL[r.call_type] || r.call_type, r.nature, r.alarm_time, r.t_di, r.t_en, r.t_as, r.t_cl, r.injuries_ff, r.injuries_civ, r.location, r.town, RUN_PROP_LABEL[r.property_type] || '', r.mutual_aid ? 'Mutual aid' : 'In district', r.occupant, r.address, r.city_state_zip, r.cause, r.origin, r.smoke_detectors, (r.apparatus || []).map(a => a.unit).join(' '), (r.responders || []).length, (r.responders || []).map(x => x.name).join('; '), r.notes]);
+  downloadText(`run-sheets-${yr}.csv`, csvOf(rows)); toast('Export ready', 'ok');
+}
+function exportRunAttendance(yr) {
+  const list = S.runs.filter(r => r.run_date.startsWith(yr)).slice().reverse();
+  const rows = [['Date', 'Incident #', 'Nature of call', 'District', 'Member']];
+  for (const r of list) for (const x of (r.responders || [])) rows.push([r.run_date, r.incident_no, RUN_TYPE_LABEL[r.call_type] || r.call_type, r.mutual_aid ? 'Mutual aid' : 'In district', x.name]);
+  downloadText(`run-attendance-${yr}.csv`, csvOf(rows)); toast('Export ready', 'ok');
+}
+
 let TAB_OVERFLOW = [];
 const TAB_BAR_MAX = 4; // primary buttons shown before a "More" button is added
 function moreSheet() {
@@ -2160,11 +2471,13 @@ function moreSheet() {
 function renderTabs() {
   const el = $('#tabs'), who = $('#who');
   if (!session || !S.me || S.needsPassword) { el.innerHTML = ''; who.innerHTML = session ? `<button class="btn sm" data-action="signout">Sign out</button>` : ''; return; }
+  if (inKiosk()) { el.innerHTML = ''; who.innerHTML = ''; return; }
   const T = (k, l) => `<button data-action="tab" data-tab="${k}"${S.tab === k ? ' aria-current="page"' : ''}>${l}</button>`;
   const showMem = S.perms.view_roster || S.perms.manage_members;
   const showApp = S.perms.view_apparatus;
   const items = [['home', 'Home']];
   if (S.me) items.push(['events', 'Events']);
+  if (canSeeRuns()) items.push(['runs', 'Run Sheets']);
   if (showApp) items.push(['rigs', 'Apparatus']);
   if (showMem) items.push(['members', 'Members']);
   if (S.me) items.push(['duties', 'Duties']);
@@ -2190,6 +2503,7 @@ function render() {
   if (S.loading) { v.innerHTML = shell('<p class="muted">Loading…</p>'); renderTabs(); return; }
   if (S.error) { v.innerHTML = shell(`<div class="banner">Something went wrong loading your data: ${esc(S.error)} <button class="btn sm" data-action="reload">Try again</button></div>`); renderTabs(); return; }
   if (!S.me) { v.innerHTML = unlinkedView(); renderTabs(); return; }
+  if (inKiosk()) { v.innerHTML = shell(kioskView()); renderTabs(); drawModal(); return; }
   let tab = S.tab; if (tab === 'members' && !(S.perms.view_roster || S.perms.manage_members)) tab = 'home';
   if ((tab === 'rigs' || tab === 'equipment') && !S.perms.view_apparatus) tab = 'home';
   if (tab === 'records' && !S.perms.admin_setup) tab = 'home';
@@ -2199,7 +2513,8 @@ function render() {
   if (tab === 'docs' && !S.me) tab = 'home';
   if (tab === 'msgs' && !S.perms.post_messages) tab = 'home';
   if (tab === 'training' && !(S.perms.view_roster || S.perms.manage_training)) tab = 'home';
-  v.innerHTML = shell(tab === 'members' ? membersView() : tab === 'rigs' ? (S.rigId ? rigDetail(S.rigId) : rigsView()) : tab === 'equipment' ? equipmentView() : tab === 'records' ? recordsView() : tab === 'events' ? eventsView() : tab === 'board' ? messageBoardRoute() : tab === 'msgs' ? msgsView() : tab === 'duties' ? dutiesView() : tab === 'training' ? trainingsView() : tab === 'docs' ? docsView() : homeView());
+  if (tab === 'runs' && !canSeeRuns()) tab = 'home';
+  v.innerHTML = shell(tab === 'members' ? membersView() : tab === 'rigs' ? (S.rigId ? rigDetail(S.rigId) : rigsView()) : tab === 'equipment' ? equipmentView() : tab === 'records' ? recordsView() : tab === 'events' ? eventsView() : tab === 'board' ? messageBoardRoute() : tab === 'msgs' ? msgsView() : tab === 'duties' ? dutiesView() : tab === 'training' ? trainingsView() : tab === 'docs' ? docsView() : tab === 'runs' ? runsView() : homeView());
   renderTabs();
   drawModal();
 }
@@ -2225,9 +2540,9 @@ async function loadAll(isRetry) {
       sb.from('message_dismissals').select('message_id')
     ]);
     for (const r of [m, rq, st, ms, ds]) if (r.error) throw r.error;
-    S.members = m.data || []; S.reqs = rq.data || []; S.settings = st.data || { probation_months: 6 };
+    const allMem = m.data || []; S.stationMems = allMem.filter(isStationMem); S.members = allMem.filter(x => !isStationMem(x)); S.reqs = rq.data || []; S.settings = st.data || { probation_months: 6 };
     S.messages = ms.data || []; S.dismissed = new Set((ds.data || []).map(x => x.message_id));
-    S.me = S.members.find(x => x.user_id === uid) || null; S.access = null; S.priv = null; S.perms = {}; S.records = [];
+    S.me = allMem.find(x => x.user_id === uid) || null; S.access = null; S.priv = null; S.perms = {}; S.records = [];
     if (S.me) {
       const [a, p] = await Promise.all([
         sb.from('member_access').select('*').eq('member_id', S.me.id).maybeSingle(),
@@ -2274,6 +2589,8 @@ async function loadAll(isRetry) {
       for (const r of [tr, at]) if (r.error) throw r.error;
       S.trainings = tr.data || []; S.attendanceRows = at.data || [];
     } else { S.trainings = []; S.attendanceRows = []; }
+    // Run sheets load softly: if the stage 18 SQL has not been run yet, the rest of the app still works.
+    if (canSeeRuns()) { await loadRuns(); } else { S.runs = []; S.runsError = ''; }
   } catch (e) {
     const msg = (e && e.message) || String(e);
     // A device whose clock reads a little behind real time can make a
@@ -2292,7 +2609,7 @@ async function loadAll(isRetry) {
 document.addEventListener('click', async e => {
   const el = e.target.closest('[data-action]'); if (!el) return;
   const a = el.dataset.action;
-  if (a === 'tab') { if (MS.length) { MS.length = 0; drawModal(); } S.tab = el.dataset.tab; if (S.tab === 'rigs') S.rigId = null; if (S.tab === 'board') { S.brdBoard = null; S.brdThread = null; } if (S.tab === 'records' && S.audit === null && !S.auditLoading) loadAudit(); render(); window.scrollTo(0, 0); }
+  if (a === 'tab') { if (MS.length) { MS.length = 0; drawModal(); } S.tab = el.dataset.tab; if (S.tab !== 'runs') S.runDraft = null; if (S.tab === 'rigs') S.rigId = null; if (S.tab === 'board') { S.brdBoard = null; S.brdThread = null; } if (S.tab === 'records' && S.audit === null && !S.auditLoading) loadAudit(); render(); window.scrollTo(0, 0); }
   else if (a === 'signout') { await sb.auth.signOut(); }
   else if (a === 'reload') { loadAll(); }
   else if (a === 'forgot-pw') { const emailField = document.querySelector('#f-signin [name=email]'); requestPasswordReset(emailField ? emailField.value.trim() : ''); }
@@ -2330,6 +2647,7 @@ document.addEventListener('click', async e => {
 });
 document.addEventListener('change', async e => {
   const t = e.target;
+  if (t.form && t.form.id === 'f-run') { runCapture(); if (t.name === 'call_type') { const b = document.getElementById('rs-fire'); if (b) b.hidden = t.value !== 'structure_fire'; } if (t.name === 'mem') runCountUpdate(); return; }
   if (t.dataset && t.dataset.od) { S.od[t.dataset.od] = t.checked; const l = $('#od-list'); if (l) l.innerHTML = odList(); return; }
   if (['eq-where', 'eq-cat', 'eq-ret'].includes(t.id)) { S.eq.where = $('#eq-where').value; S.eq.cat = $('#eq-cat').value; S.eq.ret = $('#eq-ret').checked; const l = $('#eq-list'); if (l) l.innerHTML = eqList(); return; }
   if (t.id === 'ev-past') { S.ev.past = t.checked; const l = $('#ev-list'); if (l) l.innerHTML = eventsList(); return; }
@@ -2345,6 +2663,7 @@ document.addEventListener('change', async e => {
 });
 document.addEventListener('input', e => {
   const t = e.target;
+  if (t.form && t.form.id === 'f-run') { runCapture(); if (t.id === 'run-loc') runSuggest(t.value); return; }
   if (t.id === 'mem-q') { S.q = t.value; const l = $('#mem-list'); if (l) l.innerHTML = memList(); return; }
   if (t.id === 'eq-q') { S.eq.q = t.value; const l = $('#eq-list'); if (l) l.innerHTML = eqList(); return; }
   if (t.dataset && t.dataset.ck && CK) { CK[t.dataset.ck] = t.value; return; }
@@ -2371,6 +2690,7 @@ document.addEventListener('submit', async e => {
   if (e.target.id === 'f-oos') { e.preventDefault(); saveOOS(e.target); return; }
   if (e.target.id === 'f-ret') { e.preventDefault(); saveRetire(e.target); return; }
   if (e.target.id === 'f-setpw') { e.preventDefault(); saveNewPassword(e.target); return; }
+  if (e.target.id === 'f-run') { e.preventDefault(); saveRun(e.target); return; }
   if (e.target.id === 'f-doclib') { e.preventDefault(); saveDocForm(e.target); return; }
   if (e.target.id !== 'f-signin') return;
   e.preventDefault();
@@ -2380,7 +2700,11 @@ document.addEventListener('submit', async e => {
   if (error) { S.signInError = 'That email and password did not work. Check them and try again.'; btn.disabled = false; render(); }
   else S.signInError = '';
 });
-document.addEventListener('keydown', e => { if (e.key === 'Escape' && MS.length) { MS.pop(); drawModal(); } });
+document.addEventListener('keydown', e => {
+  if (e.key === 'Escape' && MS.length) { MS.pop(); drawModal(); }
+  // Enter in a run sheet field should not save the whole sheet by accident.
+  if (e.key === 'Enter' && e.target && e.target.tagName === 'INPUT' && e.target.form && e.target.form.id === 'f-run') e.preventDefault();
+});
 
 /* ---------- start ---------- */
 async function boot() {
