@@ -1301,8 +1301,8 @@ const RIGACTIONS = {
   'run-year': el => { S.runYear = el.dataset.y; render(); },
   'run-export': el => exportRuns(el.dataset.y),
   'run-export-att': el => exportRunAttendance(el.dataset.y),
-  'kiosk-enter': () => { S.kiosk = true; S.runDraft = null; render(); window.scrollTo(0, 0); },
-  'kiosk-exit': () => { S.kiosk = false; S.runDraft = null; render(); window.scrollTo(0, 0); },
+  'kiosk-enter': () => { S.kiosk = true; S.tab = 'home'; S.runDraft = null; render(); window.scrollTo(0, 0); },
+  'kiosk-exit': () => { S.kiosk = false; S.tab = 'runs'; S.runDraft = null; render(); window.scrollTo(0, 0); },
   'kiosk-admin': async () => { await sb.auth.signOut(); },
   'mem-edit-station': el => openMemberForm(el.dataset.id)
 };
@@ -1618,7 +1618,7 @@ function evDetailSheet(id) {
     const n = Number(s.need) || 0, full = rows.length >= n, el = slotElig(s), rq = s.req ? S.reqs.find(r => r.id === s.req) : null;
     let action = '';
     if (mine && mine.slot_id === s.id && !past && !e.cancelled) action = `<button class="btn sm" data-action="ev-leave" data-event="${esc(id)}">Leave</button>`;
-    else if (!past && !e.cancelled && m) { action = !el.ok ? `<span class="muted sm">${esc(el.why)}</span>` : full ? '<span class="muted sm">Full</span>' : `<button class="btn sm primary" data-action="ev-join" data-event="${esc(id)}" data-slot="${esc(s.id)}">${mine ? 'Switch here' : 'Sign up'}</button>`; }
+    else if (!past && !e.cancelled && m && !isStationMem(m)) { action = !el.ok ? `<span class="muted sm">${esc(el.why)}</span>` : full ? '<span class="muted sm">Full</span>' : `<button class="btn sm primary" data-action="ev-join" data-event="${esc(id)}" data-slot="${esc(s.id)}">${mine ? 'Switch here' : 'Sign up'}</button>`; }
     return `<div class="card pad stack" style="gap:8px"><div class="spread"><b>${esc(s.label)}</b><span class="row">${chip(`${rows.length} of ${n}`, rows.length >= n ? 'ok' : 'warn')}${rows.length > n ? chip('Over by ' + (rows.length - n), 'bad') : ''}</span></div>
       <div class="muted sm">${s.cats && s.cats.length ? 'Open to ' + esc(s.cats.join(' and ')) + ' members. ' : 'Open to any member. '}${rq ? 'Needs a current ' + esc(rq.name) + '.' : ''}</div>
       <div class="who">${rows.length ? rows.map(x => { const mm = D.memById[x.member_id]; return `<span class="chip${x.member_id === (m && m.id) ? ' ok' : ''}">${esc(mm ? mm.name : '?')}${mgr && !past ? `<button aria-label="Remove ${esc(mm ? mm.name : '')}" data-action="ev-remove" data-event="${esc(id)}" data-member="${esc(x.member_id)}">×</button>` : ''}</span>`; }).join('') : '<span class="muted sm">Nobody yet</span>'}</div>
@@ -2229,7 +2229,8 @@ const runPeople = () => S.members.filter(m => m.status !== 'inactive').slice().s
 const canSeeRuns = () => !!(S.perms.run_sheet || S.perms.view_roster || S.perms.admin_setup);
 const canWriteRuns = () => !!(S.perms.run_sheet || S.perms.admin_setup);
 const isStationOnly = () => !!(S.perms.run_sheet && PERM_KEYS.every(k => k === 'run_sheet' || !S.perms[k]));
-const inKiosk = () => !!(S.me && (isStationOnly() || S.kiosk));
+const isStationAcct = () => !!(S.me && isStationMem(S.me));
+const inKiosk = () => !!(S.me && (isStationAcct() || isStationOnly() || S.kiosk));
 const canEditRun = r => !!(S.perms.admin_setup || (S.perms.run_sheet && (Date.now() - new Date(r.created_at).getTime()) < RUN_EDIT_DAYS * 864e5));
 
 function runToDraft(r) {
@@ -2409,7 +2410,10 @@ function kioskView() {
     ${S.runsError ? `<div class="banner">The run sheet database is not set up yet (${esc(S.runsError)}). Ask an administrator to run the stage 18 SQL.</div>` : ''}
     <h2 style="margin:18px 0 8px">Recent run sheets</h2>
     <div class="card list">${S.runs.length ? S.runs.slice(0, 12).map(runRow).join('') : '<div class="empty">No run sheets yet.</div>'}</div>
-    <div class="rs-foot">${S.kiosk ? '<button class="btn" data-action="kiosk-exit">Back to the full app</button>' : '<button class="btn" data-action="kiosk-admin">Administration sign-in</button>'}</div>`;
+    ${kioskFoot()}`;
+}
+function kioskFoot() {
+  return `<div class="rs-foot">${S.kiosk ? '<button class="btn" data-action="kiosk-exit">Back to the full app</button>' : '<button class="btn" data-action="kiosk-admin">Administration sign-in</button>'}</div>`;
 }
 
 function runReportHtml(list, yr) {
@@ -2445,7 +2449,7 @@ function runsView() {
     <div class="head-row" style="margin-top:18px"><h2>All calls in ${esc(yr)}</h2><div class="acts"><button class="btn sm" data-action="run-export" data-y="${yr}">Export calls (CSV)</button><button class="btn sm" data-action="run-export-att" data-y="${yr}">Export attendance (CSV)</button></div></div>
     <div class="card list">${list.length ? list.map(runRow).join('') : '<div class="empty">Nothing here yet.</div>'}</div>
     ${S.perms.admin_setup ? `<div class="card pad stack" style="margin-top:18px"><h2>Station account</h2>
-      <p class="muted sm">The station computer signs in with its own account that sees only the run sheet screen. Give the member the title <b>Station</b> and tick only “Fill out run sheets”. It is hidden from the roster and the in-district counts.</p>
+      <p class="muted sm">The station computer signs in with its own account that sees only the station screen: run sheet, calendar, and (if allowed) apparatus and equipment, all view-only apart from the run sheet. Give the member the title <b>Station</b>, tick “Fill out run sheets”, and tick “See apparatus, equipment, inspections and deficiencies” if you want the station to be able to look at rigs and deficiencies (view only). The calendar is always visible. It is hidden from the roster and the in-district counts.</p>
       ${station.length ? station.map(m => `<div class="li" style="padding:6px 0"><div class="t"><b>${esc(m.name)}</b><span class="muted sm">${m.user_id ? 'Signed-in account linked' : 'No sign-in linked yet'}</span></div><div class="acts"><button class="btn sm" data-action="mem-edit-station" data-id="${esc(m.id)}">Edit access</button></div></div>`).join('') : '<div class="muted sm">No station account yet.</div>'}</div>` : ''}`;
 }
 
@@ -2471,8 +2475,14 @@ function moreSheet() {
 function renderTabs() {
   const el = $('#tabs'), who = $('#who');
   if (!session || !S.me || S.needsPassword) { el.innerHTML = ''; who.innerHTML = session ? `<button class="btn sm" data-action="signout">Sign out</button>` : ''; return; }
-  if (inKiosk()) { el.innerHTML = ''; who.innerHTML = ''; return; }
   const T = (k, l) => `<button data-action="tab" data-tab="${k}"${S.tab === k ? ' aria-current="page"' : ''}>${l}</button>`;
+  if (inKiosk()) {
+    const ki = [['home', 'Run sheet']];
+    if (S.perms.view_apparatus) ki.push(['rigs', 'Apparatus'], ['equipment', 'Equipment']);
+    ki.push(['events', 'Calendar']);
+    const cur = ki.some(([k]) => k === S.tab) ? S.tab : 'home';
+    el.innerHTML = ki.map(([k, l]) => `<button data-action="tab" data-tab="${k}"${cur === k ? ' aria-current="page"' : ''}>${l}</button>`).join(''); who.innerHTML = ''; return;
+  }
   const showMem = S.perms.view_roster || S.perms.manage_members;
   const showApp = S.perms.view_apparatus;
   const items = [['home', 'Home']];
@@ -2503,7 +2513,14 @@ function render() {
   if (S.loading) { v.innerHTML = shell('<p class="muted">Loading…</p>'); renderTabs(); return; }
   if (S.error) { v.innerHTML = shell(`<div class="banner">Something went wrong loading your data: ${esc(S.error)} <button class="btn sm" data-action="reload">Try again</button></div>`); renderTabs(); return; }
   if (!S.me) { v.innerHTML = unlinkedView(); renderTabs(); return; }
-  if (inKiosk()) { v.innerHTML = shell(kioskView()); renderTabs(); drawModal(); return; }
+  if (inKiosk()) {
+    // Station screen: run sheet, plus view-only apparatus, equipment and calendar when the account has been given them.
+    let kt = S.tab;
+    if ((kt === 'rigs' || kt === 'equipment') && !S.perms.view_apparatus) kt = 'home';
+    if (!['rigs', 'equipment', 'events'].includes(kt)) kt = 'home';
+    const kbody = kt === 'rigs' ? (S.rigId ? rigDetail(S.rigId) : rigsView()) : kt === 'equipment' ? equipmentView() : kt === 'events' ? eventsView() : kioskView();
+    v.innerHTML = shell(kbody + (kt === 'home' ? '' : kioskFoot())); renderTabs(); drawModal(); return;
+  }
   let tab = S.tab; if (tab === 'members' && !(S.perms.view_roster || S.perms.manage_members)) tab = 'home';
   if ((tab === 'rigs' || tab === 'equipment') && !S.perms.view_apparatus) tab = 'home';
   if (tab === 'records' && !S.perms.admin_setup) tab = 'home';
@@ -2609,7 +2626,7 @@ async function loadAll(isRetry) {
 document.addEventListener('click', async e => {
   const el = e.target.closest('[data-action]'); if (!el) return;
   const a = el.dataset.action;
-  if (a === 'tab') { if (MS.length) { MS.length = 0; drawModal(); } S.tab = el.dataset.tab; if (S.tab !== 'runs') S.runDraft = null; if (S.tab === 'rigs') S.rigId = null; if (S.tab === 'board') { S.brdBoard = null; S.brdThread = null; } if (S.tab === 'records' && S.audit === null && !S.auditLoading) loadAudit(); render(); window.scrollTo(0, 0); }
+  if (a === 'tab') { if (MS.length) { MS.length = 0; drawModal(); } S.tab = el.dataset.tab; if (S.tab !== 'runs' && !inKiosk()) S.runDraft = null; if (S.tab === 'rigs') S.rigId = null; if (S.tab === 'board') { S.brdBoard = null; S.brdThread = null; } if (S.tab === 'records' && S.audit === null && !S.auditLoading) loadAudit(); render(); window.scrollTo(0, 0); }
   else if (a === 'signout') { await sb.auth.signOut(); }
   else if (a === 'reload') { loadAll(); }
   else if (a === 'forgot-pw') { const emailField = document.querySelector('#f-signin [name=email]'); requestPasswordReset(emailField ? emailField.value.trim() : ''); }
